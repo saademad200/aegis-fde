@@ -296,10 +296,10 @@ LEFT JOIN dense d USING (id) LEFT JOIN lexical l USING (id)
 
 Behaviour that the signatures don't fix:
 - **`enqueue_triage`** runs in one transaction:
-  1. `DELETE FROM idempotency_keys WHERE key=%s AND expires_at < now()`.
-  2. `INSERT ... ON CONFLICT (organization_id, key) DO NOTHING RETURNING key`. The stored response is `202 {"run_id", "state":"RECEIVED"}` with `expires_at = now() + interval '24 hours'`.
-  3. If a row was returned, insert `workflow_runs` and `outbox_jobs`.
-  4. Otherwise `SELECT` the stored row. If `request_hash` differs, raise `IdempotencyConflictError` (→ HTTP 422 per the IETF Idempotency-Key draft). If it matches, replay with `replayed=True`.
+  1. `INSERT ... ON CONFLICT (organization_id, key) DO NOTHING RETURNING key`. The stored response is `202 {"run_id", "state":"RECEIVED"}` with `expires_at = now() + interval '24 hours'`.
+  2. If a row was returned, insert `workflow_runs` and `outbox_jobs`.
+  3. Otherwise `SELECT` the stored row. If `request_hash` differs (`hmac.compare_digest`), raise `IdempotencyConflictError` (→ HTTP 422 per the IETF Idempotency-Key draft). If it matches, replay with `replayed=True`.
+  4. *As built (revised during implementation):* expired keys are **not** deleted inline. `purge_expired_idempotency_keys` removes them in the worker's maintenance pass. A purged key that is reused hits `workflow_runs UNIQUE (organization_id, idempotency_key)`, which is permanent, and the resulting `UniqueViolation` is mapped to `IdempotencyConflictError`. An expired key can therefore never create a second run. Until it is purged, an expired key still replays its stored response.
 - **`claim_jobs`** runs:
 
 ```sql
