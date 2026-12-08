@@ -3,6 +3,8 @@ name = "aegis-fde"
 version = "0.2.0"
 description = "Production-grade Forward-Deployed Agentic Ops, Hybrid RAG, Protocol Governance & YAML Semantic Layer Engine"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
