@@ -1,0 +1,15 @@
+{
+  "org_alpha": {
+    "total_runs": 4.0,
+    "grounded_completed_runs": 3.0,
+    "escalated_runs": 1.0,
+    "avg_latency_ms": 220.0,
+    "grounded_completion_rate": 0.75,
+    "escalation_rate": 0.25
+  },
+  "org_beta_isolated": {
+    "total_runs": 0.0,
+    "grounded_completed_runs": 0.0,
+    "grounded_completion_rate": 0.0
+  }
+}

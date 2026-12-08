@@ -1,0 +1,18 @@
+# Local-only Postgres 17 + pgvector for integration tests and footprint benchmarks.
+# Credentials are throwaway and bound to localhost; never reuse them anywhere else.
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.1-pg17  # >= 0.8.0 required for hnsw.iterative_scan
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:54329:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data  # ephemeral: every `up` starts from an empty cluster

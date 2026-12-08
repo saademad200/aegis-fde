@@ -1,0 +1,80 @@
+version: "1.0"
+domain: "enterprise_ai_ops_governance"
+
+entities:
+  - name: workflow_run
+    table: workflow_runs
+    primary_key: id
+    tenant_key: organization_id
+
+dimensions:
+  - name: run_state
+    entity: workflow_run
+    column: state
+    type: categorical
+  - name: created_day
+    entity: workflow_run
+    column: created_at
+    type: time_day
+
+metrics:
+  - name: total_runs
+    description: "Total completed or escalated triage workflow runs."
+    type: simple
+    entity: workflow_run
+    agg: count
+    expr: "id"
+    filter_state_in: ["COMPLETED", "ESCALATED"]
+    allowed_roles: ["analyst", "admin", "agent_readonly"]
+    owner: "platform-ai@company.com"
+
+  - name: grounded_completed_runs
+    description: "Completed runs achieving citation confidence score at or above 0.85."
+    type: simple
+    entity: workflow_run
+    agg: count
+    expr: "id"
+    filter_state_in: ["COMPLETED"]
+    min_confidence: 0.85
+    allowed_roles: ["analyst", "admin", "agent_readonly"]
+    owner: "platform-ai@company.com"
+
+  - name: escalated_runs
+    description: "Runs escalated for human review due to low confidence or policy triggers."
+    type: simple
+    entity: workflow_run
+    agg: count
+    expr: "id"
+    filter_state_in: ["ESCALATED"]
+    allowed_roles: ["analyst", "admin", "agent_readonly"]
+    owner: "platform-ai@company.com"
+
+  - name: avg_latency_ms
+    description: "Mean end-to-end execution latency in milliseconds across completed runs."
+    type: simple
+    entity: workflow_run
+    agg: avg
+    expr: "latency_ms"
+    filter_state_in: ["COMPLETED"]
+    allowed_roles: ["analyst", "admin", "agent_readonly"]
+    owner: "platform-ai@company.com"
+
+  - name: grounded_completion_rate
+    description: "Ratio of grounded completed runs to total completed or escalated runs."
+    type: ratio
+    numerator: "grounded_completed_runs"
+    denominator: "total_runs"
+    unit: "percentage"
+    bounds: [0.0, 1.0]
+    allowed_roles: ["analyst", "admin", "agent_readonly"]
+    owner: "platform-ai@company.com"
+
+  - name: escalation_rate
+    description: "Ratio of human-escalated runs to total completed or escalated runs."
+    type: ratio
+    numerator: "escalated_runs"
+    denominator: "total_runs"
+    unit: "percentage"
+    bounds: [0.0, 1.0]
+    allowed_roles: ["analyst", "admin", "agent_readonly"]
+    owner: "platform-ai@company.com"
