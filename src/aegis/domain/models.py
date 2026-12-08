@@ -165,3 +165,34 @@ class RunView:
     total_tokens: int
     structured_output: Mapping[str, Any] | None
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookKeyState:
+    """Which derived webhook key versions a tenant may sign with (ADR-011).
+
+    Holds no secret material: keys are derived from the master key on demand.
+    """
+
+    organization_id: UUID
+    current_version: int
+    previous_version: int | None = None
+    previous_expires_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.current_version < 1:
+            raise ValueError("current_version must be >= 1")
+        if (self.previous_version is None) != (self.previous_expires_at is None):
+            raise ValueError("previous_version and previous_expires_at are set together")
+        if self.previous_version is not None and self.previous_version >= self.current_version:
+            raise ValueError("previous_version must be older than current_version")
+
+    def accepted_versions(self, now: datetime) -> tuple[int, ...]:
+        """Current key always; the previous one only inside its rotation grace window."""
+        if (
+            self.previous_version is not None
+            and self.previous_expires_at is not None
+            and now < self.previous_expires_at
+        ):
+            return (self.current_version, self.previous_version)
+        return (self.current_version,)

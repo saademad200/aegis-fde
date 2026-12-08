@@ -21,15 +21,23 @@ from aegis.adapters.gemini_adapter import GeminiEmbeddingAdapter, GeminiLLMAdapt
 from aegis.adapters.gemini_ollama import OllamaEmbeddingAdapter, OllamaLLMAdapter
 from aegis.adapters.postgres_store import (
     PostgresHybridRetriever,
+    PostgresTenantKeyRegistry,
     PostgresTriageStore,
     create_pool,
     verify_database,
 )
+from aegis.adapters.tenant_keys import CachedTenantKeyRegistry, InMemoryTenantKeyRegistry
 from aegis.agents.triage_workflow import TriageWorkflow, grounding_threshold_from_catalog
 from aegis.config import Settings
 from aegis.domain.algorithms import TenantTokenBucket
 from aegis.domain.errors import ConfigurationError
-from aegis.ports.interfaces import EmbeddingProvider, HybridRetriever, LLMProvider, TriageStore
+from aegis.ports.interfaces import (
+    EmbeddingProvider,
+    HybridRetriever,
+    LLMProvider,
+    TenantKeyRegistry,
+    TriageStore,
+)
 from aegis.protocols.mcp_server import ReadOnlyMCPGateway
 from aegis.semantic.registry import SemanticModelCatalog, load_semantic_catalog
 
@@ -44,6 +52,7 @@ class Container:
     llm: LLMProvider
     embedder: EmbeddingProvider
     store: TriageStore
+    tenant_keys: TenantKeyRegistry
     workflow: TriageWorkflow
     rate_limiter: TenantTokenBucket
     mcp_gateway: ReadOnlyMCPGateway
@@ -105,6 +114,7 @@ def assemble(
     store: TriageStore,
     llm: LLMProvider,
     embedder: EmbeddingProvider,
+    tenant_keys: TenantKeyRegistry,
 ) -> Container:
     workflow = TriageWorkflow(
         retriever,
@@ -123,6 +133,7 @@ def assemble(
         llm=llm,
         embedder=embedder,
         store=store,
+        tenant_keys=tenant_keys,
         workflow=workflow,
         rate_limiter=intake,
         mcp_gateway=ReadOnlyMCPGateway(catalog=catalog),
@@ -137,6 +148,7 @@ def build_container(
     store: TriageStore | None = None,
     llm: LLMProvider | None = None,
     embedder: EmbeddingProvider | None = None,
+    tenant_keys: TenantKeyRegistry | None = None,
 ) -> Container:
     """Synchronous in-memory assembly for tests and offline demos (no network, no database)."""
     cfg = settings or Settings()
@@ -151,6 +163,7 @@ def build_container(
         store=store or InMemoryTriageStore(catalog),
         llm=llm or build_llm(cfg, None, bucket),
         embedder=embedder or build_embedder(cfg, None, bucket),
+        tenant_keys=tenant_keys or InMemoryTenantKeyRegistry(auto_provision=True),
     )
 
 
@@ -174,6 +187,7 @@ async def open_runtime(
         embedder = build_embedder(cfg, client, bucket)
         retriever: HybridRetriever
         store: TriageStore
+        tenant_keys: TenantKeyRegistry
         if cfg.storage_backend == "postgres":
             pool = create_pool(cfg)
             await pool.open(wait=True, timeout=30.0)
@@ -181,7 +195,19 @@ async def open_runtime(
             caps = await verify_database(pool)
             retriever = PostgresHybridRetriever(pool, embedder, caps)
             store = PostgresTriageStore(pool)
+            tenant_keys = CachedTenantKeyRegistry(
+                PostgresTenantKeyRegistry(pool), ttl_seconds=cfg.tenant_key_cache_ttl_s
+            )
         else:
             retriever = InMemoryHybridRetriever()
             store = InMemoryTriageStore(catalog)
-        yield assemble(cfg, catalog, retriever=retriever, store=store, llm=llm, embedder=embedder)
+            tenant_keys = InMemoryTenantKeyRegistry(auto_provision=True)
+        yield assemble(
+            cfg,
+            catalog,
+            retriever=retriever,
+            store=store,
+            llm=llm,
+            embedder=embedder,
+            tenant_keys=tenant_keys,
+        )

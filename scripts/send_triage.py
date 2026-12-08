@@ -3,14 +3,17 @@
     uv run python scripts/send_triage.py --org <organization_id> \
         --query "What is the triage deadline for a P1 outage?"
 
-The secret is resolved exactly like the server does it (environment, then .env, then the
-dev default), so the two cannot disagree.
+Signs with the tenant's own webhook key (ADR-011): `--tenant-key`, else
+AEGIS_TENANT_WEBHOOK_KEY, else (local convenience only) the key derived from the server's
+master key exactly as the server resolves it, so the two cannot disagree. After a rotation,
+pass `--key-version` or the new key from `scripts/tenant_key.py`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import time
 from uuid import UUID
@@ -20,13 +23,15 @@ import httpx
 from aegis.config import Settings
 from aegis.protocols.rest_api import canonical_get_payload
 from aegis.security.webhook import compute_webhook_signature
+from aegis.security.webhook_keys import derive_webhook_secret
 
 FINAL_STATES = frozenset({"COMPLETED", "ESCALATED", "FAILED"})
 
 
-def signed_headers(secret: str, payload: bytes) -> dict[str, str]:
+def signed_headers(secret: str, payload: bytes, org: UUID | None = None) -> dict[str, str]:
     ts = int(time.time())
     return {
+        **({"X-Aegis-Organization": str(org)} if org is not None else {}),
         "X-Aegis-Timestamp": str(ts),
         "X-Aegis-Signature": compute_webhook_signature(secret, ts, payload),
     }
@@ -39,8 +44,12 @@ def main() -> None:
     parser.add_argument("--query", required=True)
     parser.add_argument("--key", default=None, help="idempotency key (default: random)")
     parser.add_argument("--wait", type=float, default=30.0, help="seconds to poll; 0 = no poll")
+    parser.add_argument("--tenant-key", default=os.environ.get("AEGIS_TENANT_WEBHOOK_KEY"))
+    parser.add_argument("--key-version", type=int, default=1, help="when deriving locally")
     args = parser.parse_args()
-    secret = Settings().webhook_secret.get_secret_value()
+    secret = args.tenant_key or derive_webhook_secret(
+        Settings().webhook_master_key.get_secret_value(), args.org, args.key_version
+    )
 
     body = json.dumps(
         {
@@ -53,7 +62,7 @@ def main() -> None:
         response = client.post(
             "/api/v1/triage",
             content=body,
-            headers={"Content-Type": "application/json", **signed_headers(secret, body)},
+            headers={"Content-Type": "application/json", **signed_headers(secret, body, args.org)},
         )
         replayed = response.headers.get("Idempotent-Replayed") == "true"
         print(f"POST /api/v1/triage -> {response.status_code}{' (replayed)' if replayed else ''}")

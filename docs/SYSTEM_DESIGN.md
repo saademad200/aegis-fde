@@ -26,7 +26,7 @@ flowchart LR
       SYS[Ticketing / ops system]
     end
     subgraph Aegis["Aegis process (FastAPI + asyncio worker, 1 container)"]
-      API[REST intake<br/>HMAC → parse → rate limit]
+      API[REST intake<br/>tenant HMAC → parse → rate limit]
       WK[Outbox worker<br/>claim → FSM → complete]
       WF[TriageWorkflow FSM<br/>guardrails · RAG · schema gate]
       CON[Operator console<br/>Jinja2 + htmx]
@@ -65,6 +65,7 @@ flowchart LR
 | [008](adr/008-micro-agent-decomposition-and-trust-boundaries.md) | Every agent manifest has fewer than 10 tools and fewer than 10 topics (architecture test) | General-purpose agents | Never: this is a safety invariant |
 | [009](adr/009-tenant-scoped-async-intake-and-connection-topology.md) | Per-tenant outbox claims under RLS, no transaction across LLM calls, 4-connection pool, NOBYPASSRLS login | BYPASSRLS worker role | More than 200 tenants, or poll cycles above 1 s |
 | [010](adr/010-offline-regression-evals.md) | 25-case deterministic eval suite through the production workflow, with a golden scorecard | LLM-as-judge in CI | Real traffic available, which enables weekly sampled cases |
+| [011](adr/011-per-tenant-webhook-keys.md) | Per-tenant webhook keys derived by HMAC from a master key; versions (not secrets) in `organizations`; rotation with a grace window | Encrypted stored secrets; Ed25519 request signing | A tenant needs non-repudiation, or master-key rotation without a flag day |
 
 ---
 
@@ -189,7 +190,9 @@ erDiagram
     organizations {
         uuid id PK
         text slug UK
-        bytea webhook_secret_hash
+        int webhook_key_version
+        int webhook_prev_key_version
+        timestamptz webhook_prev_key_expires_at
         bigint monthly_token_budget
     }
     document_chunks {
@@ -299,6 +302,7 @@ dense hits without iterative scan against all 3 of the tenant's chunks with it.
 | Lexical retrieval | Inverted index (GIN) over `tsvector`; `websearch_to_tsquery` | Postgres | Exact-term recall (error codes like `ERR-4021`) that embeddings miss |
 | Fusion | Reciprocal Rank Fusion, `score = Σ 1/(60 + rank)`, hash-map merge then partial sort | `domain/algorithms.reciprocal_rank_fusion` | Scale-free (no score normalisation across incomparable metrics); k=60 from Cormack et al. |
 | Context packing | Greedy knapsack by utility/token (`rrf_score / token_count`), top-1 anchor guaranteed | `greedy_knapsack_pack` | Fills the 4,000-token budget near-optimally in O(n log n). Exact DP is O(n·W), which is pointless at this size. |
+| Tenant key lookup | TTL cache over an `OrderedDict` (LRU eviction at 10,000 entries); negative results cached too | `CachedTenantKeyRegistry` | O(1) per request; a flood of random organization ids costs one indexed query per id per 30 s |
 | Rate limiting | Token bucket in a hash map keyed by tenant (lazy refill on access) | `TenantTokenBucket` | O(1) per check, burst-tolerant, `retry_after` without consuming |
 | Job queue | Postgres table + partial btree + `FOR UPDATE SKIP LOCKED` | `PostgresTriageStore.claim_jobs` | Lock-free contention between workers; durable |
 | Backoff | Exponential with **full jitter**, `U(0, min(cap, 2^n))` | Outbox and tenacity | Spreads retry storms without coordination |
@@ -317,7 +321,8 @@ L = text length, M = markers, V/E = metric DAG.
 
 | Operation | Time | Space | Budget | Measured / enforced |
 |---|---|---|---|---|
-| Webhook verify (HMAC-SHA256 + `compare_digest`) | O(body), ≤ 64 KB | O(1) | under 1 ms | Body cap enforced (413) |
+| Tenant key lookup (cache, then primary key) | O(1) hit; O(log N) miss | O(cache) ≤ 10,000 entries | under 1 ms hit | Misses cached as well |
+| Webhook verify (key derivation + HMAC-SHA256 + `compare_digest`) | O(k · body), k ≤ 2 accepted versions, ≤ 64 KB | O(1) | under 1 ms | Body cap enforced (413) |
 | Intake transaction (3 inserts, 3 index updates) | O(log N) | O(1) | under 20 ms | — |
 | Dense probe (HNSW, ef_search=100, iterative) | ~O(ef · log N) | O(ef) | — | part of 31 ms p95 |
 | Lexical probe (GIN) | O(Σ postings) | O(n) | — | part of 31 ms p95 |
@@ -408,7 +413,7 @@ represent invalid states:
 | Idempotency key | `idempotency_keys` + `UNIQUE(org, key)` | Webhook senders retry; replays must return the same `run_id` | Naturally idempotent reads |
 | State machine | `TRANSITIONS` + `WorkflowRun.transition_to` | Auditable, bounded, testable agent behaviour | Open-ended exploration tasks (and accept that those need different guardrails) |
 | Strategy | `LLMProvider` / `EmbeddingProvider` implementations | Provider choice from config | When there is only one strategy and no tests need another |
-| Decorator | `RecordingLLM` | Prove what reached the model without changing the workflow | Stacks of many decorators that obscure the call path |
+| Decorator | `RecordingLLM`, `CachedTenantKeyRegistry` | Prove what reached the model, or add caching, without changing the wrapped component | Stacks of many decorators that obscure the call path |
 | Circuit breaker | `SimpleCircuitBreaker` | Fail fast during provider outages; protect free-tier quotas | In front of a local in-process call; for 4xx client errors (those are not counted) |
 | Retry with full jitter | tenacity + outbox backoff | Transient 429/5xx/transport errors | Non-idempotent operations without a key; validation errors |
 | Token bucket | Intake per tenant; provider-wide pacing | Bursty traffic; smooth RPM | Distributed enforcement across replicas (use a shared store) |
@@ -505,13 +510,13 @@ classDiagram
 |---|---|
 | Tenant documents, chunks, run outputs | Postgres `FORCE ROW LEVEL SECURITY` with a NOBYPASSRLS login; every statement runs in a `tenant_transaction` |
 | Audit ledger integrity | Triggers (UPDATE/DELETE/TRUNCATE), revoked grants, `ON DELETE RESTRICT` |
-| Webhook, A2A and console secrets | `SecretStr`; at least 32 characters required in production; never logged; `compare_digest` |
+| Webhook, A2A and console secrets | `SecretStr`; at least 32 characters required in production; never logged; `compare_digest`. Tenants hold only their derived webhook key; the database stores key versions, never secrets (ADR-011) |
 | LLM quota (availability) | Provider-wide pacing, circuit breaker, bounded retries, token budgets |
 | Customer data vs. vendor training | Gemini refused unless `AEGIS_GEMINI_SYNTHETIC_DATA_ONLY=true`; Ollama for anything real |
 
 Trust boundaries, from least to most trusted:
 
-1. Internet → REST intake: HMAC.
+1. Internet → REST intake: HMAC with the named tenant's own key (ADR-011).
 2. Retrieved chunk text → LLM prompt: the chunk is *data*, never instructions.
 3. LLM output → system state: parsed and gated.
 4. App role → database: RLS.
@@ -536,8 +541,8 @@ Trust boundaries, from least to most trusted:
 
 | Risk | Control | Residual risk |
 |---|---|---|
-| **API1 Broken object-level authorisation** | `GET /runs/{id}` is scoped by `organization_id` through RLS, so another tenant's id returns 404 | — |
-| **API2 Broken authentication** | <ul><li>HMAC-SHA256 over `timestamp.body` with a 300 s skew window.</li><li>Signed GET binds method, path and query.</li><li>`compare_digest` everywhere.</li></ul> | **One shared webhook secret authenticates every `organization_id`.** Per-tenant secrets need encrypted (not hashed) storage, because `webhook_secret_hash` cannot verify an HMAC. This is the top roadmap item. |
+| **API1 Broken object-level authorisation** | `GET /runs/{id}` is scoped through RLS to the tenant whose key signed the request, so another tenant's run returns 404, and another tenant's key returns 401 | — |
+| **API2 Broken authentication** | <ul><li>Per-tenant keys derived from a master key; the tenant is named in `X-Aegis-Organization` and proven by its own key (ADR-011).</li><li>HMAC-SHA256 over `timestamp.body` with a 300 s skew window.</li><li>Signed GET binds method, path and query.</li><li>Unknown tenants get the same 401 as bad signatures.</li><li>`compare_digest` everywhere.</li><li>Tested: cross-tenant key, master key used as a tenant key, rotation grace and expiry, unknown tenant, and end to end through the Postgres runtime.</li></ul> | Symmetric keys: whoever holds the master key can derive every tenant key. Master-key rotation is a flag day (ADR-011 exit). |
 | **API3 Broken object property-level authorisation** | Response models are explicit (`RunResponse`, `extra="forbid"`); no mass assignment | — |
 | **API4 Unrestricted resource consumption** | Body cap, token buckets, pagination limits (`limit=25`) | See LLM10 |
 | **API5 Broken function-level authorisation** | No admin endpoints. The console needs a separate token and returns 404 when disabled. The metric compiler enforces `MetricRole`. | Console auth is one shared token; per-operator SSO comes later |
@@ -551,7 +556,7 @@ Trust boundaries, from least to most trusted:
 
 | Threat | Example | Primary control |
 |---|---|---|
-| Spoofing | Forged webhook | HMAC + timestamp window |
+| Spoofing | Forged webhook, or one tenant acting as another | Per-tenant derived HMAC key + timestamp window; body tenant must equal the authenticated tenant |
 | Tampering | Editing the audit trail | Append-only ledger (triggers + grants) |
 | Repudiation | "The system decided this without evidence" | Ledger row per run: model, prompt version, grounding score, flags, decision snapshot |
 | Information disclosure | Tenant A reads tenant B's chunks | FORCE RLS + NOBYPASSRLS + startup guard |
@@ -560,11 +565,12 @@ Trust boundaries, from least to most trusted:
 
 ### 10.5 Known gaps (tracked, ordered by risk)
 
-1. **Per-tenant webhook secrets.** Today one global secret authenticates any `organization_id`.
-   The fix is an envelope-encrypted secret per organization, a `kid` header to select it, and
-   rotation with two active keys.
-2. **A2A card signatures are symmetric HMAC.** Any secret holder can also forge cards. Move to
+1. **A2A card signatures are symmetric HMAC.** Any secret holder can also forge cards. Move to
    asymmetric JWS (Ed25519) with a published JWKS before any cross-organisation delegation.
+2. **The webhook master key is a single point of compromise.** Per-tenant keys (ADR-011) limit
+   a leaked tenant key to that tenant, but the master derives them all, and rotating it moves
+   every tenant at once. Next: a key epoch for staged master rotation, then optional Ed25519
+   request signing per tenant.
 3. Injection detection at ingest time, not only at query time.
 4. Distributed rate limits once more than one replica runs.
 5. Hash-pinned installs (`uv sync --locked`) in the deploy pipeline.

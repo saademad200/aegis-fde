@@ -17,11 +17,11 @@ def test_production_rejects_dev_default_secrets() -> None:
 
 def test_production_rejects_short_secrets() -> None:
     with pytest.raises(ValidationError, match="at least 32"):
-        _settings(env="production", webhook_secret="x" * 31, a2a_signing_secret="y" * 40)
+        _settings(env="production", webhook_master_key="x" * 31, a2a_signing_secret="y" * 40)
 
 
 def test_production_accepts_strong_secrets() -> None:
-    cfg = _settings(env="production", webhook_secret="w" * 32, a2a_signing_secret="a" * 32)
+    cfg = _settings(env="production", webhook_master_key="w" * 32, a2a_signing_secret="a" * 32)
     assert cfg.env == "production"
 
 
@@ -36,7 +36,7 @@ def test_gemini_requires_api_key() -> None:
 
 
 def test_secrets_never_render_in_repr() -> None:
-    cfg = _settings(webhook_secret="super-secret-value")
+    cfg = _settings(webhook_master_key="super-secret-value")
     assert "super-secret-value" not in repr(cfg)
 
 

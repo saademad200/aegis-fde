@@ -33,6 +33,7 @@ from pgvector.psycopg import register_vector
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
+from pydantic import SecretStr
 
 from aegis.adapters.fake_adapters import HashingFakeEmbedder, hashing_embedding
 from aegis.adapters.postgres_store import PostgresHybridRetriever, create_pool, verify_database
@@ -146,10 +147,7 @@ def build_database(root_url: str, chunks: int, words: int) -> tuple[str, str, st
             )
         )
         conn.execute(sql.SQL("GRANT aegis_app TO {}").format(sql.Identifier(APP_LOGIN)))
-        conn.execute(
-            "INSERT INTO organizations (id, slug, webhook_secret_hash) VALUES (%s, %s, %s)",
-            (org, "footprint", b"\x00" * 32),
-        )
+        conn.execute("INSERT INTO organizations (id, slug) VALUES (%s, %s)", (org, "footprint"))
     rng = random.Random(7)  # noqa: S311 - reproducible synthetic text, not security
     with psycopg.connect(admin) as conn:
         register_vector(conn)
@@ -218,7 +216,7 @@ def measure_storage(admin: str, chunks: int) -> dict[str, object]:
 
 async def measure_latency(app_url: str, org: str, queries: int) -> dict[str, float]:
     settings = Settings(  # type: ignore[call-arg]
-        _env_file=None, storage_backend="postgres", database_url=app_url
+        _env_file=None, storage_backend="postgres", database_url=SecretStr(app_url)
     )
     pool = create_pool(settings)
     await pool.open(wait=True, timeout=10.0)
@@ -257,10 +255,11 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("docs/benchmarks/footprint.json"))
     args = parser.parse_args()
 
-    report: dict[str, object] = {
-        "machine": {"python": platform.python_version(), "platform": platform.platform()},
-        "process": measure_rss(),
+    machine: dict[str, str] = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
     }
+    report: dict[str, object] = {"machine": machine, "process": measure_rss()}
     name, admin, app, org = build_database(args.admin_url, args.chunks, args.words)
     try:
         with psycopg.connect(admin) as conn:
@@ -268,11 +267,8 @@ def main() -> None:
                 "SELECT version(), (SELECT extversion FROM pg_extension WHERE extname='vector')"
             ).fetchone()
         assert row is not None
-        report["machine"] = {
-            **report["machine"],
-            "postgres": row[0].split(",")[0],  # type: ignore[dict-item]
-            "pgvector": row[1],
-        }
+        machine["postgres"] = str(row[0]).split(",")[0]
+        machine["pgvector"] = str(row[1])
         report["storage"] = measure_storage(admin, args.chunks)
         report["hybrid_query_latency"] = asyncio.run(measure_latency(app, org, args.queries))
     finally:

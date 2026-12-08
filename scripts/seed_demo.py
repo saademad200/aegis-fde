@@ -29,6 +29,7 @@ from aegis.bootstrap import build_embedder
 from aegis.config import Settings
 from aegis.domain.algorithms import TenantTokenBucket
 from aegis.domain.models import TenantId
+from aegis.security.webhook_keys import derive_webhook_secret
 
 NAMESPACE = UUID("2b8f6a64-5d0e-4d6c-9d55-0c7b8e1f4a21")
 POLICIES: dict[str, list[str]] = {
@@ -98,9 +99,8 @@ def ensure_org(admin_url: str, slug: str) -> UUID:
     org = uuid5(NAMESPACE, slug)
     with psycopg.connect(admin_url, autocommit=True) as conn:
         conn.execute(
-            "INSERT INTO organizations (id, slug, webhook_secret_hash) VALUES (%s, %s, %s)"
-            " ON CONFLICT (id) DO NOTHING",
-            (org, slug, hashlib.sha256(slug.encode()).digest()),
+            "INSERT INTO organizations (id, slug) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
+            (org, slug),
         )
     return org
 
@@ -187,6 +187,8 @@ def main() -> None:
     print(f"migrations applied: {applied or 'none (up to date)'}")
     print(f"chunks inserted: {inserted} (embedder: {settings.embedding_provider})")
     print(f"organization_id: {org}")
+    tenant_key = derive_webhook_secret(settings.webhook_master_key.get_secret_value(), org, 1)
+    print(f"tenant webhook key (v1; give to the tenant, never the master key): {tenant_key}")
     print("\nAdd to .env:")
     print("AEGIS_STORAGE_BACKEND=postgres")
     print(f"AEGIS_DATABASE_URL={app_url}")

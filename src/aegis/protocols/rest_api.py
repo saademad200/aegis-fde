@@ -1,7 +1,12 @@
 """REST surface (ADR-007): durable webhook intake, run queries, governed metric SQL, agent card.
 
-Intake order is deliberate: size cap -> HMAC over the raw bytes -> parse -> rate limit ->
-transactional enqueue. Unauthenticated input is never parsed.
+Intake order is deliberate: size cap -> tenant HMAC over the raw bytes -> parse -> tenant
+match -> rate limit -> transactional enqueue. Unauthenticated input is never parsed.
+
+Authentication (ADR-011): the tenant is named in `X-Aegis-Organization` and its signature is
+checked with that tenant's derived key, so one tenant's key can never act for another. The
+check order (headers -> timestamp window -> key lookup -> HMAC) and a dummy verification for
+unknown tenants keep responses identical whether or not an organization exists.
 """
 
 from __future__ import annotations
@@ -10,7 +15,7 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Final
 from uuid import UUID
@@ -25,10 +30,11 @@ from aegis import __version__
 from aegis.bootstrap import Container, open_runtime
 from aegis.config import Settings
 from aegis.domain.errors import IdempotencyConflictError, SecurityViolationError
-from aegis.domain.models import RunState, TenantId
+from aegis.domain.models import RunState, TenantId, WebhookKeyState
 from aegis.protocols.a2a_card import SignedAgentCard
 from aegis.protocols.console import STATIC_DIR, build_console_router
-from aegis.security.webhook import verify_webhook_signature
+from aegis.security.webhook import check_timestamp_window
+from aegis.security.webhook_keys import verify_tenant_signature
 from aegis.semantic.compiler import compile_metric_sql
 from aegis.semantic.registry import MetricRole
 from aegis.worker import run_worker_forever
@@ -76,22 +82,42 @@ def get_container(request: Request) -> Container:
 ContainerDep = Annotated[Container, Depends(get_container)]
 TimestampHeader = Annotated[int | None, Header(alias="X-Aegis-Timestamp")]
 SignatureHeader = Annotated[str | None, Header(alias="X-Aegis-Signature")]
+OrganizationHeader = Annotated[str | None, Header(alias="X-Aegis-Organization")]
+AUTH_FAILED: Final = "Invalid webhook HMAC signature"
 
 
-def _authenticate(
-    ctr: Container, timestamp: int | None, signature: str | None, signed: bytes
-) -> None:
-    if timestamp is None or signature is None:
+async def _authenticate(
+    ctr: Container,
+    organization: str | UUID | None,
+    timestamp: int | None,
+    signature: str | None,
+    signed: bytes,
+) -> TenantId:
+    """Resolve and authenticate the calling tenant, or raise 401 without revealing why."""
+    if organization is None or timestamp is None or signature is None:
         raise HTTPException(status_code=401, detail="Missing signature headers")
     try:
-        verify_webhook_signature(
-            secret=ctr.settings.webhook_secret.get_secret_value(),
+        org = organization if isinstance(organization, UUID) else UUID(organization)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=AUTH_FAILED) from exc
+    try:
+        # Stale requests are rejected before the lookup, so they never reveal org existence.
+        check_timestamp_window(timestamp)
+        keys = await ctr.tenant_keys.get_webhook_keys(org)
+        # Unknown tenants still pay for a full verification against a key nobody holds.
+        verify_tenant_signature(
+            master_key=ctr.settings.webhook_master_key.get_secret_value(),
+            keys=keys or WebhookKeyState(organization_id=org, current_version=1),
             timestamp=timestamp,
-            raw_body=signed,
+            signed=signed,
             provided_signature=signature,
+            now=datetime.now(UTC),
         )
+        if keys is None:
+            raise SecurityViolationError(AUTH_FAILED)
     except SecurityViolationError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
+    return TenantId(org)
 
 
 def canonical_get_payload(method: str, path: str, query: str) -> bytes:
@@ -181,7 +207,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         "/api/v1/triage",
         status_code=202,
         response_model=TriageAccepted,
-        responses={401: {}, 413: {}, 422: {}, 429: {}},
+        responses={401: {}, 403: {}, 413: {}, 422: {}, 429: {}},
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -192,6 +218,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
     async def triage_intake(
         request: Request,
         ctr: ContainerDep,
+        x_aegis_organization: OrganizationHeader = None,
         x_aegis_timestamp: TimestampHeader = None,
         x_aegis_signature: SignatureHeader = None,
     ) -> JSONResponse:
@@ -201,18 +228,24 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         raw = await request.body()
         if len(raw) > MAX_BODY_BYTES:
             raise HTTPException(status_code=413, detail="Request body too large")
-        _authenticate(ctr, x_aegis_timestamp, x_aegis_signature, raw)  # before any parsing
+        tenant = await _authenticate(  # before any parsing
+            ctr, x_aegis_organization, x_aegis_timestamp, x_aegis_signature, raw
+        )
         try:
             payload = TriageRequest.model_validate_json(raw)
         except ValidationError as exc:
             raise HTTPException(
                 status_code=422, detail=exc.errors(include_url=False, include_input=False)
             ) from exc
-        if not ctr.rate_limiter.allow(payload.organization_id):
+        if payload.organization_id != tenant.value:
+            raise HTTPException(
+                status_code=403, detail="organization_id does not match X-Aegis-Organization"
+            )
+        if not ctr.rate_limiter.allow(tenant.value):
             raise HTTPException(status_code=429, detail="Tenant rate limit exceeded")
         try:
             result = await ctr.store.enqueue_triage(
-                TenantId(payload.organization_id),
+                tenant,
                 idempotency_key=payload.idempotency_key,
                 request_hash=hashlib.sha256(raw).hexdigest(),
                 input_payload={"query": payload.query},
@@ -232,8 +265,10 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         x_aegis_signature: SignatureHeader = None,
     ) -> RunResponse:
         signed = canonical_get_payload("GET", request.url.path, request.url.query)
-        _authenticate(ctr, x_aegis_timestamp, x_aegis_signature, signed)
-        view = await ctr.store.get_run(TenantId(organization_id), run_id)
+        tenant = await _authenticate(
+            ctr, organization_id, x_aegis_timestamp, x_aegis_signature, signed
+        )
+        view = await ctr.store.get_run(tenant, run_id)
         if view is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return RunResponse(

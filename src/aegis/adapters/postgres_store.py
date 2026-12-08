@@ -47,6 +47,7 @@ from aegis.domain.models import (
     RunState,
     RunView,
     TenantId,
+    WebhookKeyState,
 )
 from aegis.ports.interfaces import EmbeddingProvider
 from aegis.semantic.compiler import CompiledMetricQuery
@@ -246,6 +247,38 @@ def _rank_key(column: str) -> Any:
         return int(rank) if rank is not None else 1 << 30
 
     return key
+
+
+# --------------------------------------------------------------------------- tenant keys
+
+
+class PostgresTenantKeyRegistry:
+    """Reads webhook key versions from the tenant registry (ADR-011).
+
+    Documented RLS exception, like `list_tenant_ids`: `organizations` is the tenant registry
+    and holds no tenant data or secrets, and authentication must resolve the tenant before a
+    tenant transaction can exist. The app role can SELECT it but cannot rotate keys.
+    """
+
+    def __init__(self, pool: AppPool) -> None:
+        self._pool = pool
+
+    async def get_webhook_keys(self, organization_id: UUID) -> WebhookKeyState | None:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT webhook_key_version, webhook_prev_key_version,"
+                " webhook_prev_key_expires_at FROM organizations WHERE id = %s",
+                (organization_id,),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return WebhookKeyState(
+            organization_id=organization_id,
+            current_version=row["webhook_key_version"],
+            previous_version=row["webhook_prev_key_version"],
+            previous_expires_at=row["webhook_prev_key_expires_at"],
+        )
 
 
 # --------------------------------------------------------------------------- triage store

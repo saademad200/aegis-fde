@@ -52,7 +52,7 @@ Postgres path).
 
 ```bash
 uv sync --all-groups
-uv run ruff check src tests && uv run mypy src && uv run pytest
+uv run ruff check src tests scripts && uv run mypy src scripts && uv run pytest
 ```
 
 Integration tests skip themselves unless a database is configured (see step 3).
@@ -81,7 +81,7 @@ uv run python scripts/seed_demo.py \
 - applies the migrations (versioned and idempotent);
 - creates a `NOBYPASSRLS` login role and a demo tenant;
 - ingests synthetic policy chunks through the RLS-scoped app role;
-- prints the `.env` lines to use.
+- prints the `.env` lines to use, and the demo tenant's webhook key.
 
 Then:
 
@@ -126,19 +126,35 @@ returns 404.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/v1/triage` | HMAC over `timestamp.body` | Enqueue a triage run → `202 {run_id, state}`; replays return the same run with `Idempotent-Replayed: true` |
-| `GET` | `/api/v1/runs/{run_id}?organization_id=` | HMAC over `GET {path}?{query}` | Run state, decision, citations (tenant-scoped; another tenant gets 404) |
+| `POST` | `/api/v1/triage` | Tenant HMAC over `timestamp.body` | Enqueue a triage run → `202 {run_id, state}`; replays return the same run with `Idempotent-Replayed: true` |
+| `GET` | `/api/v1/runs/{run_id}?organization_id=` | Tenant HMAC over `GET {path}?{query}` | Run state, decision, citations (tenant-scoped; another tenant's run is 404) |
 | `GET` | `/api/v1/semantic/metrics/{name}/sql` | — | Compiled, parameterised SQL for a governed metric |
 | `GET` | `/.well-known/agent-card.json` | — | Signed A2A agent card |
 | `GET` | `/health` | — | Liveness, storage backend |
 | `GET` | `/console/{organization_id}` | Basic (console token) | Operator console |
 
-Signature headers are `X-Aegis-Timestamp` (Unix seconds, ±300 s) and
-`X-Aegis-Signature: v1=<hex HMAC-SHA256>`. See `scripts/send_triage.py` for a complete client.
+Every tenant signs with **its own key** (`whsec_...`), derived from the server's master key
+([ADR-011](docs/adr/011-per-tenant-webhook-keys.md)), so one tenant's key can never act for
+another. Headers:
+
+- `X-Aegis-Organization: <organization uuid>` (on `POST`; on `GET` the signed
+  `organization_id` query parameter names the tenant);
+- `X-Aegis-Timestamp`: Unix seconds, ±300 s;
+- `X-Aegis-Signature: v1=<hex HMAC-SHA256(tenant key, "{timestamp}.{body}")>`.
+
+See `scripts/send_triage.py` for a complete client. Operators issue and rotate keys with
+`scripts/tenant_key.py`; after `rotate`, the previous key stays valid for the grace window
+(24 h by default):
+
+```bash
+uv run python scripts/tenant_key.py show   --org <uuid> --admin-url <superuser dsn>
+uv run python scripts/tenant_key.py rotate --org <uuid> --admin-url <superuser dsn> --grace-hours 24
+```
 
 | Status | Meaning |
 |---|---|
-| `401` | Missing or invalid signature. Checked **before** the body is parsed. |
+| `401` | Missing or invalid signature, or an unknown tenant (indistinguishable). Checked **before** the body is parsed. |
+| `403` | Body `organization_id` differs from the authenticated tenant |
 | `413` | Body over 64 KB |
 | `422` | Invalid body, or an idempotency key reused with a different body |
 | `429` | Per-tenant intake rate limit |
@@ -172,7 +188,7 @@ src/aegis/
 └── bootstrap.py   explicit composition root (no DI framework)
 migrations/        001 schema · 002 RLS hardening and app role · 003 tenant outbox index
 config/semantic/   metrics.yaml (governed KPIs)
-scripts/           seed_demo · send_triage · measure_footprint · bootstrap.sh
+scripts/           seed_demo · send_triage · tenant_key · measure_footprint · bootstrap.sh
 docs/              SYSTEM_DESIGN.md · adr/ · benchmarks/ · plans/
 ```
 
@@ -187,18 +203,18 @@ The target is Render Free for the web service plus Supabase Free or Neon Free fo
   (`prepare_threshold=None`).
 - Connect as a login role that is a member of `aegis_app`, never as `postgres`; the service
   enforces this at startup.
-- Production (`AEGIS_ENV=production`) requires webhook and A2A secrets of at least 32
-  random characters.
+- Production (`AEGIS_ENV=production`) requires the webhook master key and the A2A secret to
+  be at least 32 random characters.
 
 Quotas, measured headroom and the quantitative triggers for moving to paid tiers are in
 [SYSTEM_DESIGN.md §2](docs/SYSTEM_DESIGN.md#2-0-economics).
 
 ## Known limitations
 
-- **One webhook secret for all tenants.** Per-tenant secrets with key ids are the top
-  roadmap item.
 - A2A agent cards are HMAC-signed (symmetric). Asymmetric JWS signing is required before any
   cross-organisation delegation.
+- Webhook keys are per tenant, but all are derived from one master key, so that key must live
+  only in the host's secret store; rotating it re-keys every tenant at once (ADR-011).
 - Rate limits are per process, so a multi-replica deployment needs a shared store.
 - The eval suite gates how the workflow *handles* model output; it does not score answer
   quality.

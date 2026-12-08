@@ -25,10 +25,17 @@ def verify_webhook_signature(
     max_skew_seconds: int = DEFAULT_REPLAY_WINDOW_SECONDS,
 ) -> None:
     """Verify HMAC-SHA256 webhook signature using timing-safe comparison and replay window."""
-    current_ts = int(time.time()) if now is None else now
-    if abs(current_ts - timestamp) > max_skew_seconds:
-        raise SecurityViolationError("Webhook timestamp outside permitted replay window")
+    check_timestamp_window(timestamp, now=now, max_skew_seconds=max_skew_seconds)
 
     expected = compute_webhook_signature(secret, timestamp, raw_body)
     if not hmac.compare_digest(expected, provided_signature):
         raise SecurityViolationError("Invalid webhook HMAC signature")
+
+
+def check_timestamp_window(
+    timestamp: int, *, now: int | None = None, max_skew_seconds: int = DEFAULT_REPLAY_WINDOW_SECONDS
+) -> None:
+    """Reject signatures whose timestamp is outside the replay window (both directions)."""
+    current_ts = int(time.time()) if now is None else now
+    if abs(current_ts - timestamp) > max_skew_seconds:
+        raise SecurityViolationError("Webhook timestamp outside permitted replay window")

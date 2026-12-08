@@ -45,6 +45,10 @@ def database() -> Iterator[PgDatabase]:
                 "ALTER DEFAULT PRIVILEGES IN SCHEMA public"
                 " GRANT ALL ON TABLES TO anon, authenticated"
             )
+            conn.execute(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public"
+                " GRANT EXECUTE ON FUNCTIONS TO anon, authenticated"
+            )
             for migration in MIGRATIONS:
                 conn.execute(migration.read_text(encoding="utf-8").encode())
             conn.execute(
@@ -74,8 +78,8 @@ def orgs(database: PgDatabase) -> tuple[UUID, UUID]:
     with psycopg.connect(database.admin_url, autocommit=True) as conn:
         for org in (alpha, beta):
             conn.execute(
-                "INSERT INTO organizations (id, slug, webhook_secret_hash) VALUES (%s, %s, %s)",
-                (org, f"org-{org.hex[:12]}", b"\x00" * 32),
+                "INSERT INTO organizations (id, slug) VALUES (%s, %s)",
+                (org, f"org-{org.hex[:12]}"),
             )
     return alpha, beta
 

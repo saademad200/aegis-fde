@@ -8,9 +8,9 @@ from typing import Literal
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_DEV_WEBHOOK_SECRET = "dev-webhook-secret-change-me"  # noqa: S105 - dev placeholder, rejected in production
-_DEV_A2A_SECRET = "dev-a2a-secret-change-me"  # noqa: S105 - dev placeholder, rejected in production
-_DEV_SECRETS = frozenset({_DEV_WEBHOOK_SECRET, _DEV_A2A_SECRET})
+_DEV_WEBHOOK_MASTER_KEY = "dev-webhook-master-key-change-me"  # noqa: S105 - dev only
+_DEV_A2A_SECRET = "dev-a2a-secret-change-me"  # noqa: S105 - dev only, rejected in production
+_DEV_SECRETS = frozenset({_DEV_WEBHOOK_MASTER_KEY, _DEV_A2A_SECRET})
 MIN_PRODUCTION_SECRET_LENGTH = 32
 
 
@@ -42,8 +42,10 @@ class Settings(BaseSettings):
     # Per-tenant intake ceiling for the durable triage endpoint.
     intake_rpm_per_tenant: int = Field(default=60, ge=1, le=10_000)
 
-    # Security.
-    webhook_secret: SecretStr = SecretStr(_DEV_WEBHOOK_SECRET)
+    # Security. Per-tenant webhook keys are derived from this master key (ADR-011);
+    # tenants receive their derived `whsec_...` key, never the master.
+    webhook_master_key: SecretStr = SecretStr(_DEV_WEBHOOK_MASTER_KEY)
+    tenant_key_cache_ttl_s: float = Field(default=30.0, gt=0.0, le=600.0)
     a2a_signing_secret: SecretStr = SecretStr(_DEV_A2A_SECRET)
     console_token: SecretStr = SecretStr("")
 
@@ -59,7 +61,7 @@ class Settings(BaseSettings):
 
         if self.env == "production":
             for name, secret in (
-                ("webhook_secret", self.webhook_secret),
+                ("webhook_master_key", self.webhook_master_key),
                 ("a2a_signing_secret", self.a2a_signing_secret),
             ):
                 value = secret.get_secret_value()

@@ -19,6 +19,7 @@ from aegis.domain.models import (
     RunView,
     TenantId,
     TokenBudget,
+    WebhookKeyState,
 )
 from aegis.semantic.compiler import CompiledMetricQuery
 
@@ -87,3 +88,9 @@ class TriageStore(Protocol):
     async def list_recent_runs(self, tenant: TenantId, *, limit: int = 25) -> Sequence[RunView]: ...
 
     async def run_metric(self, tenant: TenantId, compiled: CompiledMetricQuery) -> float: ...
+
+
+class TenantKeyRegistry(Protocol):
+    """Which webhook key versions each tenant may sign with (ADR-011). No secrets inside."""
+
+    async def get_webhook_keys(self, organization_id: UUID) -> WebhookKeyState | None: ...
