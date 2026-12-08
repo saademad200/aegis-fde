@@ -1,0 +1,37 @@
+{
+  "machine": {
+    "python": "3.12.9",
+    "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+    "postgres": "PostgreSQL 17.8 (Debian 17.8-1.pgdg12+1) on x86_64-pc-linux-gnu",
+    "pgvector": "0.8.1"
+  },
+  "process": {
+    "rss_after_startup_mb": 70.0,
+    "peak_rss_mb": 69.2,
+    "budget_mb": 250.0,
+    "headroom_mb": 180.8
+  },
+  "storage": {
+    "chunks_measured": 5000,
+    "heap_bytes": 8650752,
+    "toast_and_fsm_bytes": 8388608,
+    "index_bytes": {
+      "idx_chunks_embedding_hnsw": 10248192,
+      "idx_chunks_tsv_gin": 4939776,
+      "document_chunks_organization_id_document_id_chunk_index_key": 311296,
+      "document_chunks_pkey": 229376
+    },
+    "document_chunks_total_bytes": 32792576,
+    "database_total_bytes": 41203379,
+    "bytes_per_chunk": 6559,
+    "projected_50k_chunks_mb": 312.7,
+    "chunks_within_400mb_budget": 51161,
+    "note": "chunks_within_400mb_budget reserves 20% for runs, outbox, ledger and bloat"
+  },
+  "hybrid_query_latency": {
+    "queries": 200,
+    "p50_ms": 27.87,
+    "p95_ms": 31.02,
+    "max_ms": 35.58
+  }
+}
