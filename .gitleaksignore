@@ -1,0 +1,4 @@
+# Reviewed false positives (fingerprint = commit:path:rule:line). Keep this list short.
+# e5c2f19: `private_key: Ed25519PrivateKey` is a type annotation, not key material; the line
+# now carries an inline `gitleaks:allow` so later commits are not flagged.
+e5c2f193ad45a97b7e6c6184d9840c80eeda9c69:src/aegis/security/jws.py:generic-api-key:134

@@ -131,7 +131,7 @@ def jwk_from_x(x: str) -> Jwk:
 class Ed25519Signer:
     """A private signing key plus its published JWK."""
 
-    private_key: Ed25519PrivateKey
+    private_key: Ed25519PrivateKey  # gitleaks:allow (a type annotation, not key material)
     jwk: Jwk
 
     @classmethod
