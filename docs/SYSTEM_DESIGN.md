@@ -66,6 +66,7 @@ flowchart LR
 | [009](adr/009-tenant-scoped-async-intake-and-connection-topology.md) | Per-tenant outbox claims under RLS, no transaction across LLM calls, 4-connection pool, NOBYPASSRLS login | BYPASSRLS worker role | More than 200 tenants, or poll cycles above 1 s |
 | [010](adr/010-offline-regression-evals.md) | 25-case deterministic eval suite through the production workflow, with a golden scorecard | LLM-as-judge in CI | Real traffic available, which enables weekly sampled cases |
 | [011](adr/011-per-tenant-webhook-keys.md) | Per-tenant webhook keys derived by HMAC from a master key; versions (not secrets) in `organizations`; rotation with a grace window | Encrypted stored secrets; Ed25519 request signing | A tenant needs non-repudiation, or master-key rotation without a flag day |
+| [012](adr/012-ed25519-agent-cards.md) | A2A cards signed with Ed25519 detached JWS over the JCS-canonical card; keys fetched only from the card domain's own JWKS | Shared-secret HMAC cards; PyJWT/joserfc; X.509 | A partner needs organizational identity beyond its domain |
 
 ---
 
@@ -97,14 +98,14 @@ leaves headroom for spikes and bloat:
 
 | Quantity | Measured | Budget | Headroom |
 |---|---|---|---|
-| API process RSS after startup (fresh interpreter, routes loaded, lifespan run) | **70 MB** | 250 MB | 180 MB (72%) |
-| On-disk bytes per chunk (heap + TOAST + HNSW + GIN + btree), 120-word chunks | **6,559 B** | — | — |
+| API process RSS after startup (fresh interpreter, routes loaded, lifespan run) | **75 MB** | 250 MB | 175 MB (70%) |
+| On-disk bytes per chunk (heap + TOAST + HNSW + GIN + btree), 120-word chunks | **6,555 B** | — | — |
 | ↳ HNSW `halfvec(768)` index, m=16 / ef_construction=64 | 2,050 B/chunk | — | — |
 | ↳ heap + TOAST (content + 1.5 KB halfvec) | 3,408 B/chunk | — | — |
 | ↳ GIN `tsvector` | 988 B/chunk | — | — |
 | Projected 50k chunks | **313 MB** | 400 MB | 87 MB |
 | Chunks that fit the 400 MB budget with a 20% reserve for runs, ledger and bloat | **≈ 51,000** | — | — |
-| Hybrid query (embed + HNSW + FTS + RRF), 5k chunks, as the NOBYPASSRLS role | **p50 27.9 ms · p95 31.0 ms** | p95 under 300 ms | about 10× |
+| Hybrid query (embed + HNSW + FTS + RRF), 5k chunks, as the NOBYPASSRLS role | **p50 14.1 ms · p95 17.7 ms** (an earlier run on the same laptop: p95 31 ms) | p95 under 300 ms | about 10–17× |
 | Outbox claim, 40k pending jobs across 20 tenants (with migration 003) | **0.15 ms, 13 buffers** | under 5 ms | — |
 
 `halfvec` is decisive here. Rebuilding the measured breakdown with float32 `vector(1536)`
@@ -147,12 +148,13 @@ Ollama), not to compute.
 | Package | Role | Why this one | Rejected alternative (why) | Cost to runtime |
 |---|---|---|---|---|
 | Python 3.11+ / `uv` | Language, environment, lockfile | Ecosystem for AI work. `uv` gives reproducible, fast installs. | Poetry (slower, separate resolver) | — |
-| FastAPI + Starlette | HTTP, lifespan, dependency injection via `Annotated` | Async-native, OpenAPI for free, lifespan owns resources | Django (heavier ORM-centric stack), Flask (sync) | Part of the 70 MB |
+| FastAPI + Starlette | HTTP, lifespan, dependency injection via `Annotated` | Async-native, OpenAPI for free, lifespan owns resources | Django (heavier ORM-centric stack), Flask (sync) | Part of the 75 MB |
 | uvicorn[standard] | ASGI server | uvloop + httptools; single worker fits 512 MB | gunicorn multi-worker (multiplies RAM) | — |
 | Pydantic v2 + pydantic-settings | Parse every boundary (`extra="forbid"`), typed `SecretStr` settings | Rust core, strict mode, one parse at the edge | marshmallow, attrs + cattrs | — |
 | psycopg 3 + psycopg_pool | Async Postgres, pooling, `COPY` | Native async, server-side binding, `prepare_threshold=None` for poolers | asyncpg (fast, but its own type system and pool; psycopg has first-party pgvector support and sync/async parity used by tests and scripts), SQLAlchemy (removed: an ORM adds nothing to hand-written RLS SQL) | 4 connections maximum |
 | pgvector (python) | `HalfVector` adapter | Pure Python, no numpy needed | pulling in numpy (≈ 20 MB RSS when imported) | ~0 |
 | httpx | One shared `AsyncClient` for Ollama and Gemini | HTTP/1.1 keep-alive pooling, `MockTransport` for tests | aiohttp (no transport mocking), vendor SDKs (heavy, hide retries) | — |
+| cryptography | Ed25519 signatures for A2A agent cards (ADR-012) | Audited OpenSSL-backed primitives with prebuilt wheels; JWS framing kept in about 200 lines of our own code, one algorithm only | PyJWT or joserfc (more surface and algorithms than one EdDSA scheme needs); PyNaCl (libsodium, fine, but less ubiquitous) | ≈ 5 MB RSS (measured) |
 | tenacity | Retries with full-jitter backoff | Declarative, async-aware, testable (`wait_none` in tests) | Hand-rolled loops | — |
 | structlog | Structured key-value logs with bound context | Cheap, machine-parseable; events carry ids and error types, never payloads | stdlib logging alone | — |
 | PyYAML | Semantic metric catalog | `safe_load` only, parsed into Pydantic | TOML (weak for nested specs) | — |
@@ -324,8 +326,8 @@ L = text length, M = markers, V/E = metric DAG.
 | Tenant key lookup (cache, then primary key) | O(1) hit; O(log N) miss | O(cache) ≤ 10,000 entries | under 1 ms hit | Misses cached as well |
 | Webhook verify (key derivation + HMAC-SHA256 + `compare_digest`) | O(k · body), k ≤ 2 accepted versions, ≤ 64 KB | O(1) | under 1 ms | Body cap enforced (413) |
 | Intake transaction (3 inserts, 3 index updates) | O(log N) | O(1) | under 20 ms | — |
-| Dense probe (HNSW, ef_search=100, iterative) | ~O(ef · log N) | O(ef) | — | part of 31 ms p95 |
-| Lexical probe (GIN) | O(Σ postings) | O(n) | — | part of 31 ms p95 |
+| Dense probe (HNSW, ef_search=100, iterative) | ~O(ef · log N) | O(ef) | — | part of 18 ms p95 |
+| Lexical probe (GIN) | O(Σ postings) | O(n) | — | part of 18 ms p95 |
 | RRF fusion | O(n log n) | O(n) | — | microseconds |
 | Context packing | O(n log n) | O(n) | 4,000 tokens | enforced |
 | Injection scan (query + each chunk) | O(L·M) | O(1) | — | — |
@@ -338,7 +340,7 @@ L = text length, M = markers, V/E = metric DAG.
 | KPI query (covering index) | O(runs per tenant) | O(1) | under 50 ms at 100k runs | — |
 | Eval suite (25 cases, fake LLM) | O(cases) | O(cases) | p95 under 250 ms per case | 0.09 ms p95 |
 | Console payload | — | — | under 50 KB gzipped | test-enforced |
-| Process memory | — | — | under 250 MB RSS | 70 MB |
+| Process memory | — | — | under 250 MB RSS | 75 MB |
 | Database | — | ~6.6 KB/chunk | under 400 MB | ≈ 51k chunks |
 
 ---
@@ -521,6 +523,8 @@ Trust boundaries, from least to most trusted:
 3. LLM output → system state: parsed and gated.
 4. App role → database: RLS.
 5. Operator → console: Basic auth plus CSP.
+6. Partner agent → A2A delegation: its card's Ed25519 signature, verified only against keys
+   fetched from the card's own domain over HTTPS (ADR-012).
 
 ### 10.2 OWASP Top 10 for LLM Applications (2025)
 
@@ -550,12 +554,13 @@ Trust boundaries, from least to most trusted:
 | **API7 SSRF** | No user-controlled URLs. Provider base URLs come only from settings. | — |
 | **API8 Security misconfiguration** | <ul><li>Production rejects default or short secrets.</li><li>Startup rejects superuser and BYPASSRLS roles.</li><li>Security headers: `nosniff`, `no-referrer`, CSP and `frame-ancestors 'none'` on the console.</li><li>Supabase `anon`/`authenticated` revoked.</li></ul> | — |
 | **API9 Improper inventory management** | One versioned surface (`/api/v1`); OpenAPI generated from code; the console is excluded from the schema | — |
-| **API10 Unsafe consumption of APIs** | Vendor responses parsed by tolerant readers into typed results; empty or blocked candidates treated as schema-invalid; retry taxonomy (429 → retry without breaker, 5xx → retry and count, other 4xx → fail) | — |
+| **API10 Unsafe consumption of APIs** | Partner JWKS fetched fail-closed (HTTPS, SSRF guard with DNS check, no redirects, 64 KB cap, Ed25519 keys only). Vendor responses parsed by tolerant readers into typed results; empty or blocked candidates treated as schema-invalid; retry taxonomy (429 → retry without breaker, 5xx → retry and count, other 4xx → fail) | — |
 
 ### 10.4 STRIDE summary
 
 | Threat | Example | Primary control |
 |---|---|---|
+| Spoofing | Forged agent card from a partner | Ed25519 JWS, verified against the claimed domain's JWKS only; card-supplied key URLs ignored |
 | Spoofing | Forged webhook, or one tenant acting as another | Per-tenant derived HMAC key + timestamp window; body tenant must equal the authenticated tenant |
 | Tampering | Editing the audit trail | Append-only ledger (triggers + grants) |
 | Repudiation | "The system decided this without evidence" | Ledger row per run: model, prompt version, grounding score, flags, decision snapshot |
@@ -565,15 +570,15 @@ Trust boundaries, from least to most trusted:
 
 ### 10.5 Known gaps (tracked, ordered by risk)
 
-1. **A2A card signatures are symmetric HMAC.** Any secret holder can also forge cards. Move to
-   asymmetric JWS (Ed25519) with a published JWKS before any cross-organisation delegation.
-2. **The webhook master key is a single point of compromise.** Per-tenant keys (ADR-011) limit
+1. **The webhook master key is a single point of compromise.** Per-tenant keys (ADR-011) limit
    a leaked tenant key to that tenant, but the master derives them all, and rotating it moves
    every tenant at once. Next: a key epoch for staged master rotation, then optional Ed25519
    request signing per tenant.
-3. Injection detection at ingest time, not only at query time.
-4. Distributed rate limits once more than one replica runs.
-5. Hash-pinned installs (`uv sync --locked`) in the deploy pipeline.
+2. Injection detection at ingest time, not only at query time.
+3. Distributed rate limits once more than one replica runs.
+4. Hash-pinned installs (`uv sync --locked`) in the deploy pipeline.
+5. A2A trust is bound to the partner's domain through TLS; organizational identity beyond the
+   domain (X.509 or mTLS) is the ADR-012 exit path.
 
 ---
 

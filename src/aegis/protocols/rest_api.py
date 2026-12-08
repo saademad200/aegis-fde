@@ -31,8 +31,9 @@ from aegis.bootstrap import Container, open_runtime
 from aegis.config import Settings
 from aegis.domain.errors import IdempotencyConflictError, SecurityViolationError
 from aegis.domain.models import RunState, TenantId, WebhookKeyState
-from aegis.protocols.a2a_card import SignedAgentCard
+from aegis.protocols.a2a_card import CARD_PATH
 from aegis.protocols.console import STATIC_DIR, build_console_router
+from aegis.security.jws import JWKS_PATH
 from aegis.security.webhook import check_timestamp_window
 from aegis.security.webhook_keys import verify_tenant_signature
 from aegis.semantic.compiler import compile_metric_sql
@@ -184,14 +185,20 @@ def create_app(container: Container | None = None, settings: Settings | None = N
             "storage": ctr.settings.storage_backend,
         }
 
-    @app.get("/.well-known/agent-card.json")
-    async def agent_card(ctr: ContainerDep) -> dict[str, Any]:
-        card = SignedAgentCard(
-            agent_id="aegis-fde-core",
-            organization_domain="aegis.local",
-            capabilities=("hybrid_rag_triage", "semantic_kpi_query", "approval_gated_escalation"),
-        ).sign(ctr.settings.a2a_signing_secret.get_secret_value())
-        return card.model_dump(mode="json")
+    @app.get(CARD_PATH)
+    async def agent_card(ctr: ContainerDep, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "public, max-age=300"
+        card: dict[str, Any] = ctr.agent_card.model_dump(mode="json")
+        return card
+
+    @app.get(JWKS_PATH)
+    async def jwks(ctr: ContainerDep) -> JSONResponse:
+        """Public signing keys (current + retired). Partners verify agent cards against these."""
+        return JSONResponse(
+            ctr.a2a_jwks.model_dump(mode="json"),
+            media_type="application/jwk-set+json",
+            headers={"Cache-Control": "public, max-age=300"},
+        )
 
     @app.get("/api/v1/semantic/metrics/{metric_name}/sql")
     async def compile_metric(metric_name: str, ctr: ContainerDep) -> dict[str, Any]:

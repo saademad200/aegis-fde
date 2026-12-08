@@ -3,7 +3,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from aegis.config import Settings
+from aegis.config import _DEV_A2A_SEED, Settings
+from aegis.security.jws import b64url_encode
 
 
 def _settings(**kwargs: object) -> Settings:
@@ -15,14 +16,41 @@ def test_production_rejects_dev_default_secrets() -> None:
         _settings(env="production")
 
 
+STRONG_SEED = b64url_encode(bytes(range(32)))
+
+
 def test_production_rejects_short_secrets() -> None:
     with pytest.raises(ValidationError, match="at least 32"):
-        _settings(env="production", webhook_master_key="x" * 31, a2a_signing_secret="y" * 40)
+        _settings(env="production", webhook_master_key="x" * 31, a2a_signing_key=STRONG_SEED)
 
 
 def test_production_accepts_strong_secrets() -> None:
-    cfg = _settings(env="production", webhook_master_key="w" * 32, a2a_signing_secret="a" * 32)
+    cfg = _settings(env="production", webhook_master_key="w" * 32, a2a_signing_key=STRONG_SEED)
     assert cfg.env == "production"
+    assert cfg.a2a_signer().jwk.x != _settings().a2a_signer().jwk.x
+
+
+@pytest.mark.parametrize("key", ["", _DEV_A2A_SEED])
+def test_production_requires_a_real_a2a_signing_key(key: str) -> None:
+    with pytest.raises(ValidationError, match="a2a_signing_key"):
+        _settings(env="production", webhook_master_key="w" * 32, a2a_signing_key=key)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"a2a_signing_key": "not-a-seed"},
+        {"a2a_signing_key": b64url_encode(b"too short")},
+        {"a2a_retired_public_keys": ("not-a-key",)},
+    ],
+)
+def test_malformed_a2a_keys_fail_at_startup(overrides: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**overrides)
+
+
+def test_local_dev_key_is_stable_across_instances() -> None:
+    assert _settings().a2a_signer().kid == _settings().a2a_signer().kid
 
 
 def test_gemini_requires_synthetic_data_acknowledgement() -> None:

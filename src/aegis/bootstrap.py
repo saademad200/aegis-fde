@@ -38,7 +38,9 @@ from aegis.ports.interfaces import (
     TenantKeyRegistry,
     TriageStore,
 )
+from aegis.protocols.a2a_card import AgentCard
 from aegis.protocols.mcp_server import ReadOnlyMCPGateway
+from aegis.security.jws import Jwks, build_jwks
 from aegis.semantic.registry import SemanticModelCatalog, load_semantic_catalog
 
 DEFAULT_SEMANTIC_PATH: Final = Path("config/semantic/metrics.yaml")
@@ -56,6 +58,8 @@ class Container:
     workflow: TriageWorkflow
     rate_limiter: TenantTokenBucket
     mcp_gateway: ReadOnlyMCPGateway
+    agent_card: AgentCard
+    a2a_jwks: Jwks
 
 
 def _provider_bucket(cfg: Settings) -> TenantTokenBucket:
@@ -106,6 +110,18 @@ def _model_id(cfg: Settings) -> str:
     ]
 
 
+AGENT_CAPABILITIES: Final = ("hybrid_rag_triage", "semantic_kpi_query", "approval_gated_escalation")
+
+
+def build_agent_card(cfg: Settings) -> AgentCard:
+    """Signed once at startup: the card is static, so serving it costs no crypto (ADR-012)."""
+    return AgentCard(
+        agent_id=cfg.a2a_agent_id,
+        organization_domain=cfg.a2a_organization_domain,
+        capabilities=AGENT_CAPABILITIES,
+    ).sign(cfg.a2a_signer())
+
+
 def assemble(
     cfg: Settings,
     catalog: SemanticModelCatalog,
@@ -137,6 +153,8 @@ def assemble(
         workflow=workflow,
         rate_limiter=intake,
         mcp_gateway=ReadOnlyMCPGateway(catalog=catalog),
+        agent_card=build_agent_card(cfg),
+        a2a_jwks=build_jwks(cfg.a2a_signer().jwk, cfg.a2a_retired_jwks()),
     )
 
 

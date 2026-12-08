@@ -32,7 +32,7 @@ POST /api/v1/triage  ──HMAC──▶  202 {run_id}           (durable: outbo
 | **Hallucination** | The run completes only when all cited chunk ids were retrieved and confidence is at least the `min_confidence` set in `config/semantic/metrics.yaml`. |
 | **Governed KPIs** | Metrics are declared in YAML, validated (Pydantic and a Kahn DAG check), and compiled to parameterised, tenant-scoped SQL. A golden test proves SQL and in-memory results agree. |
 | **Bounded agents** | A deterministic FSM with at most 6 steps. Agent manifests have fewer than 10 tools and topics, enforced by tests. MCP access is read-only. |
-| **$0 footprint** | 70 MB RSS. About 6.6 KB per chunk on disk, so about 51k chunks fit in 400 MB. Hybrid query p95 is 31 ms (measured, see [footprint.json](docs/benchmarks/footprint.json)). |
+| **$0 footprint** | 75 MB RSS. About 6.6 KB per chunk on disk, so about 51k chunks fit in 400 MB. Hybrid query p95 is 18 ms (measured, see [footprint.json](docs/benchmarks/footprint.json)). |
 
 The full design is in **[docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)**, with decision records
 in [docs/adr/](docs/adr/). The design doc covers:
@@ -129,7 +129,8 @@ returns 404.
 | `POST` | `/api/v1/triage` | Tenant HMAC over `timestamp.body` | Enqueue a triage run → `202 {run_id, state}`; replays return the same run with `Idempotent-Replayed: true` |
 | `GET` | `/api/v1/runs/{run_id}?organization_id=` | Tenant HMAC over `GET {path}?{query}` | Run state, decision, citations (tenant-scoped; another tenant's run is 404) |
 | `GET` | `/api/v1/semantic/metrics/{name}/sql` | — | Compiled, parameterised SQL for a governed metric |
-| `GET` | `/.well-known/agent-card.json` | — | Signed A2A agent card |
+| `GET` | `/.well-known/agent-card.json` | — | A2A agent card, Ed25519 JWS-signed ([ADR-012](docs/adr/012-ed25519-agent-cards.md)) |
+| `GET` | `/.well-known/jwks.json` | — | Public keys that verify the agent card (current + retired) |
 | `GET` | `/health` | — | Liveness, storage backend |
 | `GET` | `/console/{organization_id}` | Basic (console token) | Operator console |
 
@@ -188,7 +189,7 @@ src/aegis/
 └── bootstrap.py   explicit composition root (no DI framework)
 migrations/        001 schema · 002 RLS hardening and app role · 003 tenant outbox index
 config/semantic/   metrics.yaml (governed KPIs)
-scripts/           seed_demo · send_triage · tenant_key · measure_footprint · bootstrap.sh
+scripts/           seed_demo · send_triage · tenant_key · a2a_keygen · measure_footprint · bootstrap.sh
 docs/              SYSTEM_DESIGN.md · adr/ · benchmarks/ · plans/
 ```
 
@@ -203,16 +204,16 @@ The target is Render Free for the web service plus Supabase Free or Neon Free fo
   (`prepare_threshold=None`).
 - Connect as a login role that is a member of `aegis_app`, never as `postgres`; the service
   enforces this at startup.
-- Production (`AEGIS_ENV=production`) requires the webhook master key and the A2A secret to
-  be at least 32 random characters.
+- Production (`AEGIS_ENV=production`) requires a webhook master key of at least 32 random
+  characters and a real Ed25519 A2A signing key (`uv run python scripts/a2a_keygen.py`).
 
 Quotas, measured headroom and the quantitative triggers for moving to paid tiers are in
 [SYSTEM_DESIGN.md §2](docs/SYSTEM_DESIGN.md#2-0-economics).
 
 ## Known limitations
 
-- A2A agent cards are HMAC-signed (symmetric). Asymmetric JWS signing is required before any
-  cross-organisation delegation.
+- A2A trust is bound to a partner's domain through TLS (keys come only from
+  `https://{domain}/.well-known/jwks.json`); identity beyond the domain needs X.509 or mTLS.
 - Webhook keys are per tenant, but all are derived from one master key, so that key must live
   only in the host's secret store; rotating it re-keys every tenant at once (ADR-011).
 - Rate limits are per process, so a multi-replica deployment needs a shared store.

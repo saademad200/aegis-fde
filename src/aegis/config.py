@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from aegis.domain.errors import SecurityViolationError
+from aegis.security.jws import Ed25519Signer, Jwk, b64url_encode, jwk_from_x
+
 _DEV_WEBHOOK_MASTER_KEY = "dev-webhook-master-key-change-me"  # noqa: S105 - dev only
-_DEV_A2A_SECRET = "dev-a2a-secret-change-me"  # noqa: S105 - dev only, rejected in production
-_DEV_SECRETS = frozenset({_DEV_WEBHOOK_MASTER_KEY, _DEV_A2A_SECRET})
+# Deterministic dev-only Ed25519 seed so local cards verify across restarts; refused in production.
+_DEV_A2A_SEED = b64url_encode(hashlib.sha256(b"aegis/dev-a2a-signing-key").digest())
 MIN_PRODUCTION_SECRET_LENGTH = 32
 
 
@@ -46,7 +50,13 @@ class Settings(BaseSettings):
     # tenants receive their derived `whsec_...` key, never the master.
     webhook_master_key: SecretStr = SecretStr(_DEV_WEBHOOK_MASTER_KEY)
     tenant_key_cache_ttl_s: float = Field(default=30.0, gt=0.0, le=600.0)
-    a2a_signing_secret: SecretStr = SecretStr(_DEV_A2A_SECRET)
+    # A2A agent cards are Ed25519 JWS-signed (ADR-012). The key is a base64url 32-byte seed
+    # (`scripts/a2a_keygen.py`); retired public keys (base64url `x`, JSON list in the env)
+    # stay in the published JWKS while partners' caches roll over.
+    a2a_signing_key: SecretStr = SecretStr("")
+    a2a_retired_public_keys: tuple[str, ...] = ()
+    a2a_agent_id: str = Field(default="aegis-fde-core", pattern=r"^[a-z][a-z0-9_-]{2,63}$")
+    a2a_organization_domain: str = "aegis.local"
     console_token: SecretStr = SecretStr("")
 
     # Runtime.
@@ -60,16 +70,19 @@ class Settings(BaseSettings):
             raise ValueError("db_pool_min_size must be <= db_pool_max_size")
 
         if self.env == "production":
-            for name, secret in (
-                ("webhook_master_key", self.webhook_master_key),
-                ("a2a_signing_secret", self.a2a_signing_secret),
-            ):
-                value = secret.get_secret_value()
-                if value in _DEV_SECRETS or len(value) < MIN_PRODUCTION_SECRET_LENGTH:
-                    raise ValueError(
-                        f"{name} must be a non-default secret of at least "
-                        f"{MIN_PRODUCTION_SECRET_LENGTH} characters in production"
-                    )
+            master = self.webhook_master_key.get_secret_value()
+            if master == _DEV_WEBHOOK_MASTER_KEY or len(master) < MIN_PRODUCTION_SECRET_LENGTH:
+                raise ValueError(
+                    "webhook_master_key must be a non-default secret of at least "
+                    f"{MIN_PRODUCTION_SECRET_LENGTH} characters in production"
+                )
+            if self.a2a_signing_key.get_secret_value() in ("", _DEV_A2A_SEED):
+                raise ValueError(
+                    "a2a_signing_key must be set to a non-default Ed25519 seed in production "
+                    "(generate one with scripts/a2a_keygen.py)"
+                )
+        self.a2a_signer()  # parse once at the boundary: malformed keys fail at startup
+        self.a2a_retired_jwks()
 
         if "gemini" in (self.llm_provider, self.embedding_provider):
             if not self.gemini_synthetic_data_only:
@@ -80,3 +93,16 @@ class Settings(BaseSettings):
             if not self.gemini_api_key.get_secret_value():
                 raise ValueError("AEGIS_GEMINI_API_KEY is required for a Gemini provider")
         return self
+
+    def a2a_signer(self) -> Ed25519Signer:
+        return Ed25519Signer.from_b64url_seed(
+            self.a2a_signing_key.get_secret_value() or _DEV_A2A_SEED
+        )
+
+    def a2a_retired_jwks(self) -> tuple[Jwk, ...]:
+        try:
+            return tuple(jwk_from_x(x) for x in self.a2a_retired_public_keys)
+        except (SecurityViolationError, ValueError) as exc:
+            raise ValueError(
+                "a2a_retired_public_keys must be base64url Ed25519 public keys"
+            ) from exc

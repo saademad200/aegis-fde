@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import pytest
+
 from aegis.agents.manifests import ALL_MICRO_AGENTS, ProtocolSurface
-from aegis.protocols.a2a_card import SignedAgentCard
+from aegis.domain.errors import SecurityViolationError
+from aegis.protocols.a2a_card import AgentCard, verify_agent_card
+from aegis.security.jws import Ed25519Signer, build_jwks
 
 
 def test_every_micro_agent_has_fewer_than_ten_tools_and_topics() -> None:
@@ -21,13 +25,15 @@ def test_readonly_mcp_agents_cannot_mutate_state() -> None:
 
 
 def test_a2a_agent_card_signing_and_tamper_detection() -> None:
-    secret = "unit-test-a2a-secret"
-    card = SignedAgentCard(
+    signer = Ed25519Signer.from_seed(bytes(range(32)))
+    card = AgentCard(
         agent_id="aegis-fde-core",
         organization_domain="example.com",
         capabilities=("semantic_kpi_query", "hybrid_rag_triage"),
-    ).sign(secret)
-    assert card.verify(secret) is True
+    ).sign(signer)
+    jwks = build_jwks(signer.jwk)
+    assert verify_agent_card(card, jwks, expected_domain="example.com") == signer.kid
 
     tampered = card.model_copy(update={"capabilities": ("unrestricted_write",)})
-    assert tampered.verify(secret) is False
+    with pytest.raises(SecurityViolationError):
+        verify_agent_card(tampered, jwks, expected_domain="example.com")

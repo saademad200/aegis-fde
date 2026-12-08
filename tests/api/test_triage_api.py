@@ -14,7 +14,9 @@ from aegis.adapters.tenant_keys import InMemoryTenantKeyRegistry
 from aegis.bootstrap import Container, build_container
 from aegis.config import Settings
 from aegis.domain.models import WebhookKeyState
+from aegis.protocols.a2a_card import AgentCard, verify_agent_card
 from aegis.protocols.rest_api import AUTH_FAILED, canonical_get_payload, create_app
+from aegis.security.jws import Ed25519Signer, b64url_encode, build_jwks, jwks_from_json
 from aegis.security.webhook import compute_webhook_signature
 from aegis.security.webhook_keys import derive_webhook_secret
 from aegis.worker import run_worker_once
@@ -267,6 +269,32 @@ def test_openapi_documents_triage_request_schema(client: TestClient) -> None:
     schema = post["requestBody"]["content"]["application/json"]
     assert set(schema["schema"]["properties"]) == {"organization_id", "idempotency_key", "query"}
     assert "X-Aegis-Organization" in {p["name"] for p in post["parameters"]}
+
+
+def test_published_agent_card_verifies_against_published_jwks(client: TestClient) -> None:
+    card_response = client.get("/.well-known/agent-card.json")
+    jwks_response = client.get("/.well-known/jwks.json")
+    assert jwks_response.headers["content-type"].startswith("application/jwk-set+json")
+    assert "max-age=300" in jwks_response.headers["cache-control"]
+    card = AgentCard.model_validate(card_response.json())
+    jwks = jwks_from_json(jwks_response.json())
+    assert verify_agent_card(card, jwks, expected_domain=card.organization_domain)
+
+
+def test_jwks_publishes_retired_keys_but_signs_with_current() -> None:
+    old = Ed25519Signer.from_seed(bytes(range(1, 33)))
+    settings = Settings(  # type: ignore[call-arg]
+        _env_file=None,
+        a2a_signing_key=b64url_encode(bytes(range(32))),
+        a2a_retired_public_keys=(old.jwk.x,),
+    )
+    with TestClient(create_app(build_container(settings))) as c:
+        kids = [key["kid"] for key in c.get("/.well-known/jwks.json").json()["keys"]]
+        card = AgentCard.model_validate(c.get("/.well-known/agent-card.json").json())
+    assert kids == [settings.a2a_signer().kid, old.kid]
+    current_only = build_jwks(settings.a2a_signer().jwk)
+    signed_by = verify_agent_card(card, current_only, expected_domain=card.organization_domain)
+    assert signed_by == settings.a2a_signer().kid
 
 
 def test_lifespan_owns_runtime_when_no_container_injected() -> None:
