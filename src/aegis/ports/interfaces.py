@@ -1,19 +1,44 @@
+"""Hexagonal ports: the only contracts the domain and agents depend on (ADR-001).
+
+Adapters satisfy these structurally (`typing.Protocol`), so there is no inheritance
+coupling and no DI framework: `bootstrap.py` wires concrete adapters explicitly.
+"""
+
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
+from uuid import UUID
 
-from aegis.domain.models import RetrievedChunk, TenantId, TokenBudget
+from aegis.domain.models import (
+    ClaimedJob,
+    EnqueueResult,
+    LLMResult,
+    RetrievedChunk,
+    RunOutcome,
+    RunView,
+    TenantId,
+    TokenBudget,
+)
+from aegis.semantic.compiler import CompiledMetricQuery
 
 
 class LLMProvider(Protocol):
+    """Strategy port: Ollama, Gemini, or a deterministic fake are interchangeable."""
+
     async def generate_structured(
         self,
         *,
         system_prompt: str,
         untrusted_xml: str,
         budget: TokenBudget,
-    ) -> dict[str, Any]: ...
+    ) -> LLMResult: ...
+
+
+class EmbeddingProvider(Protocol):
+    """Returns exactly EMBEDDING_DIM floats for a retrieval query."""
+
+    async def embed_query(self, text: str) -> Sequence[float]: ...
 
 
 class HybridRetriever(Protocol):
@@ -24,3 +49,41 @@ class HybridRetriever(Protocol):
         query: str,
         top_k: int = 12,
     ) -> Sequence[RetrievedChunk]: ...
+
+
+class TriageStore(Protocol):
+    """Repository port for durable intake (ADR-004), the run lifecycle, and governed metrics.
+
+    Every method except `list_tenant_ids` executes inside a tenant-scoped transaction.
+    """
+
+    async def enqueue_triage(
+        self,
+        tenant: TenantId,
+        *,
+        idempotency_key: str,
+        request_hash: str,
+        input_payload: Mapping[str, Any],
+    ) -> EnqueueResult: ...
+
+    async def list_tenant_ids(self) -> Sequence[TenantId]: ...
+
+    async def claim_jobs(
+        self, tenant: TenantId, *, batch_size: int = 5
+    ) -> Sequence[ClaimedJob]: ...
+
+    async def complete_job(
+        self, tenant: TenantId, job: ClaimedJob, outcome: RunOutcome
+    ) -> None: ...
+
+    async def fail_job(self, tenant: TenantId, job: ClaimedJob, error: str) -> None: ...
+
+    async def requeue_stale(self, tenant: TenantId, *, older_than_seconds: int = 300) -> int: ...
+
+    async def purge_expired_idempotency_keys(self, tenant: TenantId) -> int: ...
+
+    async def get_run(self, tenant: TenantId, run_id: UUID) -> RunView | None: ...
+
+    async def list_recent_runs(self, tenant: TenantId, *, limit: int = 25) -> Sequence[RunView]: ...
+
+    async def run_metric(self, tenant: TenantId, compiled: CompiledMetricQuery) -> float: ...

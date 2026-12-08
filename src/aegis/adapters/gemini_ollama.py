@@ -1,86 +1,129 @@
+"""Local zero-cost Ollama adapters (development default: qwen2.5:7b + nomic-embed-text)."""
+
 from __future__ import annotations
 
-import time
-from typing import Any
+from collections.abc import Sequence
 
 import httpx
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_random_exponential
+from pydantic import BaseModel, ConfigDict
+from tenacity.wait import wait_base
 
-from aegis.domain.errors import ProviderRateLimitError, ProviderUnavailableError
-from aegis.domain.models import TokenBudget
+from aegis.adapters.resilience import (
+    DEFAULT_WAIT,
+    SimpleCircuitBreaker,
+    post_json,
+    resilient_call,
+)
+from aegis.domain.models import LLMResult, TokenBudget
+
+__all__ = ["OllamaEmbeddingAdapter", "OllamaLLMAdapter", "SimpleCircuitBreaker"]
 
 
-class SimpleCircuitBreaker:
-    """Opens after N consecutive provider failures to protect latency and free-tier quotas."""
+class _VendorEnvelope(BaseModel):
+    # Tolerant reader for third-party envelopes: unknown vendor fields are ignored, while our
+    # own contracts (requests, LLM decisions, eval cases) are parsed with extra="forbid".
+    model_config = ConfigDict(extra="ignore")
 
-    def __init__(self, failure_threshold: int = 5, cooldown_seconds: float = 30.0) -> None:
-        self._threshold = failure_threshold
-        self._cooldown = cooldown_seconds
-        self._failures = 0
-        self._opened_at: float | None = None
 
-    def check(self) -> None:
-        if self._opened_at is None:
-            return
-        if time.monotonic() - self._opened_at >= self._cooldown:
-            self._opened_at = None
-            self._failures = 0
-            return
-        raise ProviderUnavailableError("Upstream LLM circuit breaker is open")
+class _OllamaMessage(_VendorEnvelope):
+    content: str = ""
 
-    def record_success(self) -> None:
-        self._failures = 0
-        self._opened_at = None
 
-    def record_failure(self) -> None:
-        self._failures += 1
-        if self._failures >= self._threshold:
-            self._opened_at = time.monotonic()
+class _OllamaChatResponse(_VendorEnvelope):
+    model: str = ""
+    message: _OllamaMessage = _OllamaMessage()
+    prompt_eval_count: int = 0
+    eval_count: int = 0
+
+
+class _OllamaEmbedResponse(_VendorEnvelope):
+    embeddings: list[list[float]]
 
 
 class OllamaLLMAdapter:
-    """Local zero-cost Ollama JSON adapter with circuit breaker and full-jitter retries."""
+    """JSON-mode chat via a shared httpx client, circuit breaker and full-jitter retries."""
 
-    def __init__(self, base_url: str, model: str) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        base_url: str,
+        model: str,
+        breaker: SimpleCircuitBreaker | None = None,
+        wait: wait_base = DEFAULT_WAIT,
+        max_attempts: int = 3,
+    ) -> None:
+        self._client = client
         self._base_url = base_url.rstrip("/")
         self._model = model
-        self._cb = SimpleCircuitBreaker()
+        self._breaker = breaker or SimpleCircuitBreaker()
+        self._wait = wait
+        self._max_attempts = max_attempts
 
-    @retry(
-        retry=retry_if_exception_type(ProviderRateLimitError),
-        wait=wait_random_exponential(multiplier=0.5, max=8.0),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
     async def generate_structured(
         self,
         *,
         system_prompt: str,
         untrusted_xml: str,
         budget: TokenBudget,
-    ) -> dict[str, Any]:
-        self._cb.check()
+    ) -> LLMResult:
         payload = {
             "model": self._model,
             "format": "json",
             "stream": False,
-            "options": {"num_predict": budget.max_output_tokens},
+            "options": {"num_predict": budget.max_output_tokens, "temperature": 0},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": untrusted_xml},
             ],
         }
-        try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-                resp = await client.post(f"{self._base_url}/api/chat", json=payload)
-            if resp.status_code == 429:
-                raise ProviderRateLimitError("Upstream rate limit hit")
-            resp.raise_for_status()
-            self._cb.record_success()
-            data: dict[str, Any] = resp.json()
-            return data
-        except ProviderRateLimitError:
-            raise
-        except httpx.HTTPError as exc:
-            self._cb.record_failure()
-            raise ProviderUnavailableError(f"Ollama call failed: {exc}") from exc
+
+        async def call() -> LLMResult:
+            response = await post_json(
+                self._client, f"{self._base_url}/api/chat", provider="ollama", json_body=payload
+            )
+            data = _OllamaChatResponse.model_validate(response.json())
+            return LLMResult(
+                raw_text=data.message.content,
+                input_tokens=data.prompt_eval_count,
+                output_tokens=data.eval_count,
+                model_id=data.model or self._model,
+            )
+
+        return await resilient_call(
+            call, breaker=self._breaker, wait=self._wait, max_attempts=self._max_attempts
+        )
+
+
+class OllamaEmbeddingAdapter:
+    """`POST /api/embed`; nomic-embed-text natively returns 768 dimensions (halfvec(768))."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        base_url: str,
+        model: str,
+        breaker: SimpleCircuitBreaker | None = None,
+        wait: wait_base = DEFAULT_WAIT,
+    ) -> None:
+        self._client = client
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._breaker = breaker or SimpleCircuitBreaker()
+        self._wait = wait
+
+    async def embed_query(self, text: str) -> Sequence[float]:
+        async def call() -> Sequence[float]:
+            response = await post_json(
+                self._client,
+                f"{self._base_url}/api/embed",
+                provider="ollama",
+                json_body={"model": self._model, "input": text},
+            )
+            data = _OllamaEmbedResponse.model_validate(response.json())
+            if not data.embeddings:
+                raise ValueError("Ollama returned no embeddings")
+            return data.embeddings[0]
+
+        return await resilient_call(call, breaker=self._breaker, wait=self._wait)

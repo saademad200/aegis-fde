@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -95,6 +96,17 @@ class TenantTokenBucket:
             state.tokens -= cost
             return True
         return False
+
+    def retry_after(self, tenant_id: UUID, cost: float = 1.0, now: float | None = None) -> float:
+        """Seconds until `cost` tokens are available, without consuming any. O(1)."""
+        if cost > self._capacity:
+            return math.inf
+        state = self._buckets.get(tenant_id)
+        if state is None:
+            return 0.0
+        ts = time.monotonic() if now is None else now
+        tokens = min(self._capacity, state.tokens + max(0.0, ts - state.last_refill) * self._rate)
+        return 0.0 if tokens >= cost else (cost - tokens) / self._rate
 
 
 def scan_suspicious_markers(text: str, markers: Sequence[str]) -> list[str]:

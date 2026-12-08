@@ -1,0 +1,12 @@
+{% if runs %}
+<table>
+  <thead><tr><th>Run</th><th>State</th><th>Conf.</th><th>Latency</th><th>Flags</th><th>Summary</th><th>Created</th></tr></thead>
+  <tbody>
+  {% for run in runs %}
+    <tr><td><code title="{{ run.run_id }}">{{ run.short_id }}</code></td><td><span class="state s-{{ run.state | lower }}">{{ run.state }}</span></td><td>{{ run.confidence }}</td><td>{{ run.latency }}</td><td>{{ run.flags }}</td><td class="summary">{{ run.summary }}</td><td>{{ run.created_at }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No runs yet for this tenant.</p>
+{% endif %}

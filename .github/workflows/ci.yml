@@ -23,10 +23,48 @@ jobs:
         run: uv sync --all-groups
       - name: Lint (ruff)
         run: uv run ruff check src tests
+      - name: Format check (ruff)
+        run: uv run ruff format --check src tests
       - name: Typecheck (mypy --strict)
         run: uv run mypy src
-      - name: Run deterministic test suite
+      - name: Unit, API and eval suites (integration auto-skipped)
         run: uv run pytest -v
+      - name: Upload eval scorecard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-scorecard
+          path: artifacts/eval_scorecard.json
+          if-no-files-found: warn
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      AEGIS_TEST_ADMIN_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+      - name: Install dependencies
+        run: uv sync --all-groups
+      - name: RLS, outbox, hybrid retrieval and KPI parity against real Postgres
+        run: uv run pytest tests/integration -v
 
   secret-scan:
     runs-on: ubuntu-latest

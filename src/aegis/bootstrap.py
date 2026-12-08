@@ -1,15 +1,39 @@
+"""Explicit zero-framework composition root: the only module that knows concrete adapters."""
+
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
-from aegis.adapters.fake_adapters import DeterministicFakeLLM, InMemoryHybridRetriever
-from aegis.adapters.gemini_ollama import OllamaLLMAdapter
+import httpx
+
+from aegis.adapters.fake_adapters import (
+    FAKE_MODEL_ID,
+    DeterministicFakeLLM,
+    HashingFakeEmbedder,
+    InMemoryHybridRetriever,
+    InMemoryTriageStore,
+)
+from aegis.adapters.gemini_adapter import GeminiEmbeddingAdapter, GeminiLLMAdapter
+from aegis.adapters.gemini_ollama import OllamaEmbeddingAdapter, OllamaLLMAdapter
+from aegis.adapters.postgres_store import (
+    PostgresHybridRetriever,
+    PostgresTriageStore,
+    create_pool,
+    verify_database,
+)
+from aegis.agents.triage_workflow import TriageWorkflow, grounding_threshold_from_catalog
 from aegis.config import Settings
 from aegis.domain.algorithms import TenantTokenBucket
-from aegis.ports.interfaces import HybridRetriever, LLMProvider
+from aegis.domain.errors import ConfigurationError
+from aegis.ports.interfaces import EmbeddingProvider, HybridRetriever, LLMProvider, TriageStore
 from aegis.protocols.mcp_server import ReadOnlyMCPGateway
 from aegis.semantic.registry import SemanticModelCatalog, load_semantic_catalog
+
+DEFAULT_SEMANTIC_PATH: Final = Path("config/semantic/metrics.yaml")
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,35 +42,146 @@ class Container:
     catalog: SemanticModelCatalog
     retriever: HybridRetriever
     llm: LLMProvider
+    embedder: EmbeddingProvider
+    store: TriageStore
+    workflow: TriageWorkflow
     rate_limiter: TenantTokenBucket
     mcp_gateway: ReadOnlyMCPGateway
 
 
-def build_container(
-    settings: Settings | None = None,
-    semantic_path: Path = Path("config/semantic/metrics.yaml"),
-) -> Container:
-    """Explicit zero-framework composition root."""
-    cfg = settings or Settings()
-    catalog = load_semantic_catalog(semantic_path)
-    retriever: HybridRetriever = InMemoryHybridRetriever()
+def _provider_bucket(cfg: Settings) -> TenantTokenBucket:
+    return TenantTokenBucket(rate_per_second=cfg.max_rpm / 60.0, burst_capacity=float(cfg.max_rpm))
 
-    llm: LLMProvider
+
+def build_llm(
+    cfg: Settings, client: httpx.AsyncClient | None, bucket: TenantTokenBucket
+) -> LLMProvider:
+    if cfg.llm_provider == "fake":
+        return DeterministicFakeLLM()
+    if client is None:
+        raise ConfigurationError(f"llm_provider={cfg.llm_provider!r} needs an HTTP client")
     if cfg.llm_provider == "ollama":
-        llm = OllamaLLMAdapter(base_url=cfg.ollama_base_url, model=cfg.ollama_model)
-    else:
-        llm = DeterministicFakeLLM()
-
-    limiter = TenantTokenBucket(
-        rate_per_second=cfg.max_rpm / 60.0,
-        burst_capacity=float(cfg.max_rpm),
+        return OllamaLLMAdapter(client, base_url=cfg.ollama_base_url, model=cfg.ollama_model)
+    return GeminiLLMAdapter(
+        client,
+        api_key=cfg.gemini_api_key.get_secret_value(),
+        model=cfg.gemini_model,
+        key_bucket=bucket,
     )
-    mcp_gateway = ReadOnlyMCPGateway(catalog=catalog)
+
+
+def build_embedder(
+    cfg: Settings, client: httpx.AsyncClient | None, bucket: TenantTokenBucket
+) -> EmbeddingProvider:
+    if cfg.embedding_provider == "fake":
+        return HashingFakeEmbedder()
+    if client is None:
+        raise ConfigurationError(
+            f"embedding_provider={cfg.embedding_provider!r} needs an HTTP client"
+        )
+    if cfg.embedding_provider == "ollama":
+        return OllamaEmbeddingAdapter(
+            client, base_url=cfg.ollama_base_url, model=cfg.ollama_embed_model
+        )
+    return GeminiEmbeddingAdapter(
+        client,
+        api_key=cfg.gemini_api_key.get_secret_value(),
+        model=cfg.gemini_embed_model,
+        key_bucket=bucket,
+    )
+
+
+def _model_id(cfg: Settings) -> str:
+    return {"fake": FAKE_MODEL_ID, "ollama": cfg.ollama_model, "gemini": cfg.gemini_model}[
+        cfg.llm_provider
+    ]
+
+
+def assemble(
+    cfg: Settings,
+    catalog: SemanticModelCatalog,
+    *,
+    retriever: HybridRetriever,
+    store: TriageStore,
+    llm: LLMProvider,
+    embedder: EmbeddingProvider,
+) -> Container:
+    workflow = TriageWorkflow(
+        retriever,
+        llm,
+        grounding_min_confidence=grounding_threshold_from_catalog(catalog),
+        model_id=_model_id(cfg),
+    )
+    intake = TenantTokenBucket(
+        rate_per_second=cfg.intake_rpm_per_tenant / 60.0,
+        burst_capacity=float(cfg.intake_rpm_per_tenant),
+    )
     return Container(
         settings=cfg,
         catalog=catalog,
         retriever=retriever,
         llm=llm,
-        rate_limiter=limiter,
-        mcp_gateway=mcp_gateway,
+        embedder=embedder,
+        store=store,
+        workflow=workflow,
+        rate_limiter=intake,
+        mcp_gateway=ReadOnlyMCPGateway(catalog=catalog),
     )
+
+
+def build_container(
+    settings: Settings | None = None,
+    semantic_path: Path = DEFAULT_SEMANTIC_PATH,
+    *,
+    retriever: HybridRetriever | None = None,
+    store: TriageStore | None = None,
+    llm: LLMProvider | None = None,
+    embedder: EmbeddingProvider | None = None,
+) -> Container:
+    """Synchronous in-memory assembly for tests and offline demos (no network, no database)."""
+    cfg = settings or Settings()
+    if cfg.storage_backend != "memory":
+        raise ConfigurationError("build_container is memory-only; use open_runtime for Postgres")
+    catalog = load_semantic_catalog(semantic_path)
+    bucket = _provider_bucket(cfg)
+    return assemble(
+        cfg,
+        catalog,
+        retriever=retriever or InMemoryHybridRetriever(),
+        store=store or InMemoryTriageStore(catalog),
+        llm=llm or build_llm(cfg, None, bucket),
+        embedder=embedder or build_embedder(cfg, None, bucket),
+    )
+
+
+@asynccontextmanager
+async def open_runtime(
+    settings: Settings | None = None,
+    semantic_path: Path = DEFAULT_SEMANTIC_PATH,
+) -> AsyncIterator[Container]:
+    """Own every long-lived resource (HTTP client, DB pool) for one process lifetime."""
+    cfg = settings or Settings()
+    catalog = load_semantic_catalog(semantic_path)
+    async with AsyncExitStack() as stack:
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(
+                timeout=httpx.Timeout(30.0, connect=5.0),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        )
+        bucket = _provider_bucket(cfg)
+        llm = build_llm(cfg, client, bucket)
+        embedder = build_embedder(cfg, client, bucket)
+        retriever: HybridRetriever
+        store: TriageStore
+        if cfg.storage_backend == "postgres":
+            pool = create_pool(cfg)
+            await pool.open(wait=True, timeout=30.0)
+            stack.push_async_callback(pool.close)
+            caps = await verify_database(pool)
+            retriever = PostgresHybridRetriever(pool, embedder, caps)
+            store = PostgresTriageStore(pool)
+        else:
+            retriever = InMemoryHybridRetriever()
+            store = InMemoryTriageStore(catalog)
+        yield assemble(cfg, catalog, retriever=retriever, store=store, llm=llm, embedder=embedder)

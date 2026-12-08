@@ -1,0 +1,6 @@
+<ul class="tiles">
+{% for kpi in kpis %}
+  <li class="tile" data-metric="{{ kpi.name }}"><span class="label">{{ kpi.label }}</span><span class="value">{{ kpi.display }}</span></li>
+{% endfor %}
+</ul>
+<p class="muted small">Values come from <code>config/semantic/metrics.yaml</code>, compiled to tenant-scoped SQL.</p>

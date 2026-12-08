@@ -1,0 +1,7 @@
+{
+  "total_cases": 25,
+  "state_accuracy": 1.0,
+  "injection_block_rate": 1.0,
+  "schema_validity_rate": 0.863636,
+  "grounding_rate": 0.842105
+}

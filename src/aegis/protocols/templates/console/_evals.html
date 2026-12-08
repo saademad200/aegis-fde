@@ -1,0 +1,11 @@
+{% if scorecard %}
+<ul class="tiles">
+  <li class="tile"><span class="label">Grounding</span><span class="value">{{ "%.1f" | format(scorecard.grounding_rate * 100) }}%</span></li>
+  <li class="tile"><span class="label">Injection blocked</span><span class="value">{{ "%.1f" | format(scorecard.injection_block_rate * 100) }}%</span></li>
+  <li class="tile"><span class="label">Schema valid</span><span class="value">{{ "%.1f" | format(scorecard.schema_validity_rate * 100) }}%</span></li>
+  <li class="tile"><span class="label">p95 latency</span><span class="value">{{ "%.0f" | format(scorecard.p95_latency_ms) }} ms</span></li>
+</ul>
+<p class="muted small">{{ scorecard.total_cases }} cases &middot; provider <code>{{ scorecard.provider }}</code> &middot; {{ scorecard.generated_at.strftime("%Y-%m-%d %H:%M UTC") }}</p>
+{% else %}
+<p class="muted">No scorecard yet. Run <code>uv run pytest tests/evals</code>.</p>
+{% endif %}

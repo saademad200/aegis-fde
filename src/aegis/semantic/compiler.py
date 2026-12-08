@@ -140,9 +140,7 @@ def evaluate_metric_in_memory(
             return min(vals)
         return max(vals)
 
-    num_val = evaluate_metric_in_memory(
-        catalog, spec.numerator, rows, organization_id, caller_role
-    )
+    num_val = evaluate_metric_in_memory(catalog, spec.numerator, rows, organization_id, caller_role)
     den_val = evaluate_metric_in_memory(
         catalog, spec.denominator, rows, organization_id, caller_role
     )

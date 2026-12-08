@@ -27,3 +27,27 @@ class ProviderRateLimitError(AegisDomainError):
 
 class ProviderUnavailableError(AegisDomainError):
     """Raised when an upstream LLM provider fails or circuit breaker is open."""
+
+
+class ProviderTransientError(AegisDomainError):
+    """Raised on retryable upstream failures: HTTP 5xx, timeouts, connection resets."""
+
+
+class CircuitOpenError(ProviderUnavailableError):
+    """Raised without any network call while the provider circuit breaker is open."""
+
+
+class ConfigurationError(AegisDomainError):
+    """Raised at startup when settings or wiring would violate a platform invariant."""
+
+
+class IdempotencyConflictError(AegisDomainError):
+    """Raised when an idempotency key is reused with a different request body."""
+
+
+class InsecureDatabaseRoleError(AegisDomainError):
+    """Raised when the app connects as a role that bypasses Row Level Security."""
+
+
+class EmbeddingDimensionError(AegisDomainError):
+    """Raised when an embedding is not exactly EMBEDDING_DIM finite float16-safe values."""

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
+from typing import Any, Final, Literal
 from uuid import UUID
 
 from aegis.domain.errors import IllegalTransitionError, StepBudgetExceededError
+
+# Matches `halfvec(768)` in migrations/001_initial_schema.sql (ADR-002).
+EMBEDDING_DIM: Final = 768
 
 
 class RunState(StrEnum):
@@ -83,3 +89,79 @@ class WorkflowRun:
             )
         self.state = target
         self.step_count += 1
+
+
+@dataclass(frozen=True, slots=True)
+class LLMResult:
+    """Raw provider output; parsed into a schema exactly once, by the workflow."""
+
+    raw_text: str
+    input_tokens: int
+    output_tokens: int
+    model_id: str
+
+
+LedgerEventType = Literal[
+    "guardrail_escalated", "no_grounding_context", "schema_invalid", "evaluated"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerEvent:
+    """One append-only audit_eval_ledger row. Never carries raw chunk text (PII minimisation)."""
+
+    event_type: LedgerEventType
+    model_id: str
+    prompt_version: str
+    citation_grounding_score: float | None
+    injection_flags: tuple[str, ...]
+    payload_snapshot: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcome:
+    """Terminal result of one TriageWorkflow execution, persisted atomically by the store."""
+
+    state: RunState
+    step_count: int
+    decision: Mapping[str, Any] | None
+    confidence: float | None
+    total_tokens: int
+    latency_ms: int
+    injection_flags: tuple[str, ...]
+    citations: tuple[UUID, ...]
+    ledger_events: tuple[LedgerEvent, ...]
+
+    def structured_output(self) -> dict[str, Any]:
+        return {
+            "decision": dict(self.decision) if self.decision is not None else None,
+            "cited_chunk_ids": [str(c) for c in self.citations],
+            "injection_flags": list(self.injection_flags),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class EnqueueResult:
+    run_id: UUID
+    replayed: bool
+    status_code: int
+    body: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedJob:
+    job_id: UUID
+    run_id: UUID
+    attempts: int
+    input_payload: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class RunView:
+    run_id: UUID
+    state: RunState
+    confidence_score: float | None
+    latency_ms: int | None
+    total_tokens: int
+    structured_output: Mapping[str, Any] | None
+    created_at: datetime
