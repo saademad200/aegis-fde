@@ -76,8 +76,8 @@ def test_only_the_owner_can_execute_rotation(database: PgDatabase) -> None:
     with psycopg.connect(database.admin_url) as conn:
         for role in ("aegis_app", "anon", "authenticated"):
             row = conn.execute(
-                "SELECT has_function_privilege(%s, 'rotate_webhook_key(uuid, interval)', 'EXECUTE')",
-                (role,),
+                "SELECT has_function_privilege(%s, %s, 'EXECUTE')",
+                (role, "rotate_webhook_key(uuid, interval)"),
             ).fetchone()
             assert row == (False,), f"{role} can execute rotate_webhook_key"
 
