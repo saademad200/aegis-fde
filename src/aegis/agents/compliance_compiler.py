@@ -1,9 +1,13 @@
 """Compile a compliance dossier: SBOM -> public advisories -> finding ledger -> clocks -> evidence.
 
-Application service over two ports (ADR-013, ADR-014). Its order is deliberate. Inputs are
-parsed and validated before any network call. Feeds are read before any database write, so a
-feed outage changes nothing. The ledger is updated before the dossier is built, so detection
-times come from the durable record and never from this request.
+Application service over two ports (ADR-013, ADR-014, ADR-015). Its order is deliberate.
+Inputs are parsed and validated before any network call. Feeds are read before any database
+write, so a feed outage changes nothing. The ledger is updated before the dossier is built,
+so detection times come from the durable record and never from this request.
+
+`compile` serves a tenant upload. `refresh` replays a watchlist's stored source against fresh
+feeds, unattended; it adds no evaluations (the ledger keeps the operator's) and saves only if
+no upload landed while it ran.
 """
 
 from __future__ import annotations
@@ -17,12 +21,13 @@ from aegis.domain.compliance.clock import validate_evaluation as check_evaluatio
 from aegis.domain.compliance.dossier import (
     ComplianceDossier,
     EvidenceAttestation,
+    attested_artifact_ids,
     build_dossier,
     canonical_bytes,
     load_dossier,
     sha256_hex,
 )
-from aegis.domain.compliance.ledger import FindingObservation, StoredDossier
+from aegis.domain.compliance.ledger import FindingObservation, StoredDossier, StoredFinding
 from aegis.domain.compliance.profiles import (
     FedrampClass,
     Framework,
@@ -30,6 +35,7 @@ from aegis.domain.compliance.profiles import (
     profile_for,
 )
 from aegis.domain.compliance.sbom import normalize_purl, parse_sbom, query_purl
+from aegis.domain.compliance.watchlist import RefreshCandidate, WatchlistSource
 from aegis.domain.errors import ComplianceInputError, SecurityViolationError
 from aegis.domain.models import TenantId
 from aegis.ports.interfaces import AdvisoryFeed, ComplianceRepository
@@ -71,10 +77,58 @@ class ComplianceCompiler:
 
     async def compile(self, tenant: TenantId, request: DossierRequest) -> CompiledDossier:
         profile = profile_for(request.framework, request.fedramp_class)
-        sbom = parse_sbom(request.sbom_json)
+        source = WatchlistSource(
+            framework=request.framework,
+            fedramp_class=request.fedramp_class,
+            sbom=parse_sbom(request.sbom_json),
+            evidence=dict(request.evidence or {}),
+        )
+        _check_evidence(source)
         now = self._clock()
         evaluations = self._index(request.evaluations, profile, now)
+        compiled, used = await self._build(
+            tenant, request.watchlist_id, profile, source, evaluations, now
+        )
+        await self._repository.save_dossier(
+            tenant,
+            self._stored(request.watchlist_id, compiled, now),
+            source=source,
+            findings_total=compiled.dossier.summary.findings_total,
+            clocks_overdue=_overdue(compiled.dossier),
+        )
+        unmatched = tuple(f"{aid} @ {purl}" for purl, aid in sorted(set(evaluations) - used))
+        return CompiledDossier(
+            compiled.dossier, compiled.dossier_json, compiled.dossier_sha256, unmatched
+        )
 
+    async def refresh(
+        self, tenant: TenantId, candidate: RefreshCandidate
+    ) -> CompiledDossier | None:
+        """Re-check one watchlist. None if an upload superseded it while this ran."""
+        source = candidate.source
+        profile = profile_for(source.framework, source.fedramp_class)
+        _check_evidence(source)  # before any feed call, like an upload
+        now = self._clock()
+        compiled, _ = await self._build(tenant, candidate.watchlist_id, profile, source, {}, now)
+        saved = await self._repository.save_refreshed_dossier(
+            tenant,
+            self._stored(candidate.watchlist_id, compiled, now),
+            revision=candidate.revision,
+            findings_total=compiled.dossier.summary.findings_total,
+            clocks_overdue=_overdue(compiled.dossier),
+        )
+        return compiled if saved else None
+
+    async def _build(
+        self,
+        tenant: TenantId,
+        watchlist_id: str,
+        profile: FrameworkProfile,
+        source: WatchlistSource,
+        evaluations: Mapping[tuple[str, str], FindingEvaluation],
+        now: datetime,
+    ) -> tuple[CompiledDossier, set[tuple[str, str]]]:
+        sbom = source.sbom
         purls = sorted({p for p in (query_purl(c) for c in sbom.components) if p is not None})
         lookup = await self._feed.lookup(purls)  # may raise: nothing has been written yet
 
@@ -109,30 +163,38 @@ class ComplianceCompiler:
                 )
             )
 
-        ledger = await self._repository.observe_findings(
-            tenant, request.watchlist_id, observations, now=now
+        previous = await self._previous(tenant, watchlist_id)
+        ledger: Mapping[str, StoredFinding] = await self._repository.observe_findings(
+            tenant, watchlist_id, observations, now=now
         )
         dossier = build_dossier(
             organization_id=tenant.value,
-            watchlist_id=request.watchlist_id,
+            watchlist_id=watchlist_id,
             profile=profile,
             sbom=sbom,
             lookup=lookup,
             ledger=ledger,
-            evidence=request.evidence or {},
+            evidence=source.evidence,
             now=now,
+            previous=previous,
         )
         data = canonical_bytes(dossier)
-        digest = sha256_hex(data)
-        await self._repository.save_dossier(
-            tenant,
-            StoredDossier(request.watchlist_id, profile.framework.value, data, digest, now),
-            sbom_sha256=sbom.document_sha256,
-            findings_total=dossier.summary.findings_total,
-            clocks_overdue=dossier.summary.clocks_by_state[ClockState.OVERDUE.value],
+        return CompiledDossier(dossier, data, sha256_hex(data), ()), used
+
+    async def _previous(self, tenant: TenantId, watchlist_id: str) -> ComplianceDossier | None:
+        """The last dossier, to date clock revisions against. Unverifiable: treat all as new."""
+        try:
+            found = await load_verified_dossier(self._repository, tenant, watchlist_id)
+        except SecurityViolationError:
+            return None
+        return found[0] if found is not None else None
+
+    @staticmethod
+    def _stored(watchlist_id: str, compiled: CompiledDossier, now: datetime) -> StoredDossier:
+        framework = compiled.dossier.profile.framework.value
+        return StoredDossier(
+            watchlist_id, framework, compiled.dossier_json, compiled.dossier_sha256, now
         )
-        unmatched = tuple(f"{aid} @ {purl}" for purl, aid in sorted(set(evaluations) - used))
-        return CompiledDossier(dossier, data, digest, unmatched)
 
     @staticmethod
     def _index(
@@ -149,6 +211,16 @@ class ComplianceCompiler:
                 )
             indexed[key] = evaluation
         return indexed
+
+
+def _check_evidence(source: WatchlistSource) -> None:
+    unknown = sorted(set(source.evidence) - attested_artifact_ids(source.framework))
+    if unknown:
+        raise ComplianceInputError(f"Unknown evidence artifacts: {', '.join(unknown)}")
+
+
+def _overdue(dossier: ComplianceDossier) -> int:
+    return dossier.summary.clocks_by_state[ClockState.OVERDUE.value]
 
 
 async def load_verified_dossier(

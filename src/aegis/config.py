@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,6 +16,7 @@ _DEV_WEBHOOK_MASTER_KEY = "dev-webhook-master-key-change-me"  # noqa: S105 - dev
 # Deterministic dev-only Ed25519 seed so local cards verify across restarts; refused in production.
 _DEV_A2A_SEED = b64url_encode(hashlib.sha256(b"aegis/dev-a2a-signing-key").digest())
 MIN_PRODUCTION_SECRET_LENGTH = 32
+MIN_COMPLIANCE_REFRESH_S: Final = 900
 
 
 class Settings(BaseSettings):
@@ -55,6 +56,11 @@ class Settings(BaseSettings):
     )
     # Each compile fans out to OSV, so it has its own, tighter per-tenant budget.
     compliance_rpm_per_tenant: int = Field(default=6, ge=1, le=600)
+    # Unattended re-checks (ADR-015): a watchlist whose dossier is older than this is
+    # re-checked against fresh feeds by the background worker. 0 turns re-checks off.
+    # The longest a new KEV listing can go unseen is this interval plus the 1 h KEV cache.
+    compliance_refresh_interval_s: int = Field(default=6 * 3600, ge=0, le=7 * 86_400)
+    compliance_refresh_batch: int = Field(default=10, ge=1, le=200)  # per pass, all tenants
 
     # Security. Per-tenant webhook keys are derived from this master key (ADR-011);
     # tenants receive their derived `whsec_...` key, never the master.
@@ -78,6 +84,11 @@ class Settings(BaseSettings):
     def _enforce_platform_invariants(self) -> Settings:
         if self.db_pool_min_size > self.db_pool_max_size:
             raise ValueError("db_pool_min_size must be <= db_pool_max_size")
+        if 0 < self.compliance_refresh_interval_s < MIN_COMPLIANCE_REFRESH_S:
+            raise ValueError(
+                f"compliance_refresh_interval_s must be 0 (off) or at least "
+                f"{MIN_COMPLIANCE_REFRESH_S} seconds: each re-check queries OSV"
+            )
 
         if self.env == "production":
             master = self.webhook_master_key.get_secret_value()

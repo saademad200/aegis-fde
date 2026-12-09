@@ -17,6 +17,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Path, Request, Response
 from fastapi.responses import HTMLResponse
 
+from aegis.bootstrap import Container
 from aegis.domain.compliance.clock import ClockState, humanize
 from aegis.domain.compliance.countdown import ClockRow, clock_rows, state_counts
 from aegis.domain.compliance.cvss import Severity
@@ -117,6 +118,15 @@ def _clock_context(dossier: ComplianceDossier, selected: ClockFilter) -> dict[st
     }
 
 
+def recheck_note(ctr: Container) -> str:
+    """How this dossier stays current (ADR-015), stated on the page next to its age."""
+    interval = ctr.settings.compliance_refresh_interval_s
+    if ctr.compliance_refresher is None or not ctr.settings.worker_enabled:
+        return "Automatic re-checks are off: upload the SBOM again to refresh this dossier."
+    every = f"{interval // 3600} h" if interval % 3600 == 0 else f"{interval // 60} min"
+    return f"Re-checked against OSV and KEV every {every}; deadlines move only earlier."
+
+
 def build_compliance_console_router() -> APIRouter:
     router = APIRouter(
         prefix="/console/{org_id}/compliance",
@@ -157,6 +167,7 @@ def build_compliance_console_router() -> APIRouter:
                 "watchlist_id": watchlist_id,
                 "dossier": dossier,
                 "dossier_sha256": stored.dossier_sha256,
+                "recheck_note": recheck_note(ctr),
                 "severities": [s.value for s in Severity],
                 "states": [s.value for s in ClockState],
             }

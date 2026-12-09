@@ -60,7 +60,9 @@ class ClockDelta(BaseModel):
     tier_id: str
     advisory_id: str
     component_purl: str
-    previous: ClockState
+    # None: the clock was added, or its timing revised, after `since` (say by a re-check that
+    # saw a new KEV listing), so its state then is not comparable.
+    previous: ClockState | None
     current: ClockState
 
 
@@ -137,7 +139,9 @@ def countdown_report(
     deltas: list[ClockDelta] = []
     for finding in dossier.findings:
         for clock in finding.clocks:
-            before, after = state_at(clock, since), state_at(clock, now)
+            revised = clock.revised_at is not None and clock.revised_at > since
+            before = None if revised else state_at(clock, since)
+            after = state_at(clock, now)
             if before is not after:
                 deltas.append(
                     ClockDelta(

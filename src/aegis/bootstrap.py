@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Final
 
@@ -33,6 +34,7 @@ from aegis.adapters.postgres_store import (
 )
 from aegis.adapters.tenant_keys import CachedTenantKeyRegistry, InMemoryTenantKeyRegistry
 from aegis.agents.compliance_compiler import ComplianceCompiler
+from aegis.agents.compliance_refresh import ComplianceRefresher
 from aegis.agents.triage_workflow import TriageWorkflow, grounding_threshold_from_catalog
 from aegis.config import Settings
 from aegis.domain.algorithms import TenantTokenBucket
@@ -71,6 +73,7 @@ class Container:
     compliance_repo: ComplianceRepository
     compliance: ComplianceCompiler
     compliance_rate_limiter: TenantTokenBucket
+    compliance_refresher: ComplianceRefresher | None  # None: re-checks are off
 
 
 def _provider_bucket(cfg: Settings) -> TenantTokenBucket:
@@ -145,6 +148,7 @@ def assemble(
     advisories: AdvisoryFeed,
     compliance_repo: ComplianceRepository,
 ) -> Container:
+    compiler = ComplianceCompiler(advisories, compliance_repo)
     workflow = TriageWorkflow(
         retriever,
         llm,
@@ -169,7 +173,8 @@ def assemble(
         agent_card=build_agent_card(cfg),
         a2a_jwks=build_jwks(cfg.a2a_signer().jwk, cfg.a2a_retired_jwks()),
         compliance_repo=compliance_repo,
-        compliance=ComplianceCompiler(advisories, compliance_repo),
+        compliance=compiler,
+        compliance_refresher=build_compliance_refresher(cfg, compiler, compliance_repo),
         compliance_rate_limiter=TenantTokenBucket(
             rate_per_second=cfg.compliance_rpm_per_tenant / 60.0,
             burst_capacity=float(cfg.compliance_rpm_per_tenant),
@@ -208,6 +213,19 @@ def build_container(
         tenant_keys=tenant_keys or InMemoryTenantKeyRegistry(auto_provision=True),
         advisories=advisories or UnavailableAdvisoryFeed(),
         compliance_repo=compliance_repo or InMemoryComplianceRepository(),
+    )
+
+
+def build_compliance_refresher(
+    cfg: Settings, compiler: ComplianceCompiler, repository: ComplianceRepository
+) -> ComplianceRefresher | None:
+    if cfg.compliance_refresh_interval_s == 0 or cfg.advisory_feed == "disabled":
+        return None
+    return ComplianceRefresher(
+        compiler,
+        repository,
+        max_age=timedelta(seconds=cfg.compliance_refresh_interval_s),
+        batch=cfg.compliance_refresh_batch,
     )
 
 

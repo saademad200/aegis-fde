@@ -233,7 +233,9 @@ async def test_bad_input_is_rejected_before_any_feed_call() -> None:
     future = FindingEvaluation(
         advisory_id="CVE-2021-44228", component_purl=LOG4J_PURL, detected_at=NOW + timedelta(days=1)
     )
-    for request in (_request(sbom_json="{}"), _request(evaluations=(future,))):
+    unknown = {"cra_cvd_policy": EvidenceAttestation(present=True)}  # a CRA id, MedTech watchlist
+    bad = (_request(sbom_json="{}"), _request(evaluations=(future,)), _request(evidence=unknown))
+    for request in bad:
         with pytest.raises(ComplianceInputError):
             await _compiler(InMemoryComplianceRepository(), feed=feed).compile(TENANT, request)
     assert feed.calls == []

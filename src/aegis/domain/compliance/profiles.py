@@ -50,6 +50,9 @@ class ClockBasis(StrEnum):
     EVALUATED = "evaluated"
     FIX_AVAILABLE = "fix_available"
     KEV_DUE_DATE = "kev_due_date"
+    # Set on a clock, never on a tier: the tier's basis, moved later to when the active
+    # exploitation its obligation rests on became known (ADR-014).
+    EXPLOITATION_KNOWN = "exploitation_known"
 
 
 class Applicability(StrEnum):

@@ -20,7 +20,7 @@ from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
 from typing import Final
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from aegis.domain.compliance.advisories import ADVISORY_ID_PATTERN, Advisory
 from aegis.domain.compliance.cvss import Severity
@@ -70,11 +70,13 @@ class FindingEvaluation(BaseModel):
     # Exploitation the operator knows of that CISA KEV does not (yet) list. It can only add
     # obligations: False never un-lists a KEV entry.
     actively_exploited: bool | None = None
+    # When the operator learned of that exploitation. Absent: known since first detection.
+    exploitation_known_at: AwareDatetime | None = None
     fix_available_at: AwareDatetime | None = None
     completed: dict[str, AwareDatetime] = Field(default_factory=dict, max_length=16)
     note: str | None = Field(default=None, max_length=500)
 
-    @field_validator("detected_at", "evaluated_at", "fix_available_at")
+    @field_validator("detected_at", "evaluated_at", "exploitation_known_at", "fix_available_at")
     @classmethod
     def _utc(cls, value: datetime | None) -> datetime | None:
         return _to_utc(value)
@@ -87,8 +89,19 @@ class FindingEvaluation(BaseModel):
                 raise ValueError("completed keys must be tier ids like 'cra_early_warning'")
         return {tier_id: when.astimezone(UTC) for tier_id, when in sorted(value.items())}
 
+    @model_validator(mode="after")
+    def _exploitation_date_needs_exploitation(self) -> FindingEvaluation:
+        if self.exploitation_known_at is not None and self.actively_exploited is not True:
+            raise ValueError("exploitation_known_at requires actively_exploited: true")
+        return self
+
     def timestamps(self) -> list[datetime]:
-        fixed = [self.detected_at, self.evaluated_at, self.fix_available_at]
+        fixed = [
+            self.detected_at,
+            self.evaluated_at,
+            self.exploitation_known_at,
+            self.fix_available_at,
+        ]
         return [ts for ts in fixed if ts is not None] + list(self.completed.values())
 
 
@@ -104,6 +117,18 @@ class SlaClock(BaseModel):
     completed_at: datetime | None
     presumptions: tuple[str, ...] = ()
     note: str | None = None
+    # When this clock's timing (basis, deadline, completion) last changed, as far as this
+    # engine knows: set by build_dossier against the previous dossier. A countdown reports a
+    # clock revised after `since` even when time alone would not have changed its state.
+    revised_at: datetime | None = None
+
+    def same_timing(self, other: SlaClock) -> bool:
+        return (self.basis, self.basis_at, self.deadline_at, self.completed_at) == (
+            other.basis,
+            other.basis_at,
+            other.deadline_at,
+            other.completed_at,
+        )
 
 
 def finding_id(component_purl: str, advisory_id: str) -> str:
@@ -173,37 +198,77 @@ def compute_clocks(
 ) -> tuple[SlaClock, ...]:
     clocks: list[SlaClock] = []
     for tier in profile.tiers:
-        applies, presumptions = _applies(tier, advisory, evaluation)
+        applies, presumptions, known_from = _applies(tier, advisory, evaluation)
         if not applies:
             continue
-        clock = _clock(tier, advisory, detected_at, evaluation, presumptions)
+        clock = _clock(tier, advisory, detected_at, evaluation, presumptions, known_from)
         if clock is not None:
             clocks.append(clock)
     return tuple(clocks)
 
 
+class _Exploitation(BaseModel):
+    """Whether exploitation is known and since when: `since=None` means since detection."""
+
+    model_config = ConfigDict(frozen=True)
+
+    known: bool
+    since: datetime | None = None
+    source: str | None = None
+
+
+def _exploitation(advisory: Advisory, evaluation: FindingEvaluation | None) -> _Exploitation:
+    """The earliest moment active exploitation was known, from KEV or the operator.
+
+    KEV gives a date, not a time: a listing counts from 00:00 UTC on its dateAdded, the
+    earliest moment it can have been public. An operator assertion without
+    `exploitation_known_at` counts from first detection, the stricter reading.
+    """
+    moments: list[tuple[datetime | None, str]] = []
+    if advisory.kev is not None:
+        listed = datetime.combine(advisory.kev.date_added, time.min, tzinfo=UTC)
+        moments.append((listed, f"CISA KEV dateAdded {advisory.kev.date_added.isoformat()}"))
+    if evaluation is not None and evaluation.actively_exploited is True:
+        moments.append((evaluation.exploitation_known_at, "operator exploitation_known_at"))
+    if not moments:
+        return _Exploitation(known=False)
+    if any(when is None for when, _ in moments):
+        return _Exploitation(known=True)
+    when, source = min(moments, key=lambda moment: moment[0] or datetime.min.replace(tzinfo=UTC))
+    return _Exploitation(known=True, since=when, source=source)
+
+
 def _applies(
     tier: SlaTier, advisory: Advisory, evaluation: FindingEvaluation | None
-) -> tuple[bool, tuple[str, ...]]:
+) -> tuple[bool, tuple[str, ...], _Exploitation | None]:
+    """Whether a tier applies, the presumptions it rests on, and the exploitation it waits for.
+
+    An obligation that exists only because of active exploitation cannot start before the
+    exploitation was known: a finding detected in January and KEV-listed in April owes its
+    24-hour CRA early warning from April, not from January.
+    """
     if tier.applies_when is Applicability.ALWAYS:
-        return True, ()
-    exploited_known = evaluation is not None and evaluation.actively_exploited is True
+        return True, (), None
+    exploited = _exploitation(advisory, evaluation)
     if tier.applies_when is Applicability.ACTIVELY_EXPLOITED:
-        return advisory.kev is not None or exploited_known, ()
+        return exploited.known, (), exploited
     if tier.applies_when is Applicability.PAIN_TIMED:
         # Unevaluated: the clock waits for the evaluation. PAIN 0-1: routine operations only.
         pain = evaluation.pain if evaluation is not None else None
-        return pain is None or pain >= 2, ()
+        return pain is None or pain >= 2, (), None
     determined = evaluation.uncontrolled_risk if evaluation is not None else None
     if determined is not None:
-        return determined, ()
+        return determined, (), None
+    grounds: list[str] = []
     if advisory.kev is not None:
-        return True, ("uncontrolled risk presumed: listed in CISA KEV",)
-    if exploited_known:
-        return True, ("uncontrolled risk presumed: actively exploited (operator)",)
-    if advisory.severity in {Severity.CRITICAL, Severity.HIGH}:
-        return True, (f"uncontrolled risk presumed: {advisory.severity.value} severity",)
-    return False, ()
+        grounds.append("uncontrolled risk presumed: listed in CISA KEV")
+    if evaluation is not None and evaluation.actively_exploited is True:
+        grounds.append("uncontrolled risk presumed: actively exploited (operator)")
+    severe = advisory.severity in {Severity.CRITICAL, Severity.HIGH}
+    if severe:
+        grounds.append(f"uncontrolled risk presumed: {advisory.severity.value} severity")
+    # Severity holds from detection; exploitation only from when it was known.
+    return bool(grounds), tuple(grounds), None if severe else exploited
 
 
 def _clock(
@@ -212,8 +277,10 @@ def _clock(
     detected_at: datetime,
     evaluation: FindingEvaluation | None,
     presumptions: tuple[str, ...],
+    exploited: _Exploitation | None = None,
 ) -> SlaClock | None:
     note: str | None = None
+    basis = tier.clock_basis
     basis_at: datetime | None
     deadline_at: datetime | None = None
     found = list(presumptions)
@@ -228,6 +295,14 @@ def _clock(
             note = "The KEV entry has no due date"
     else:
         basis_at, note = _basis(tier.clock_basis, advisory, detected_at, evaluation)
+        if (
+            exploited is not None
+            and exploited.since is not None
+            and basis_at is not None
+            and exploited.since > basis_at
+        ):
+            basis, basis_at = ClockBasis.EXPLOITATION_KNOWN, exploited.since
+            found.append(f"starts when exploitation became known ({exploited.source})")
         window = _window(tier, evaluation, found)
         if window is None and tier.window_kind is WindowKind.PAIN_TABLE:
             if evaluation is not None and evaluation.pain is not None:
@@ -247,7 +322,7 @@ def _clock(
         tier_id=tier.tier_id,
         rule_ref=tier.rule_ref,
         force=tier.force,
-        basis=tier.clock_basis,
+        basis=basis,
         basis_at=basis_at,
         deadline_at=deadline_at,
         completed_at=completed,

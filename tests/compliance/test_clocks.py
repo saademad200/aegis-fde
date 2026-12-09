@@ -112,7 +112,7 @@ def test_cra_times_only_actively_exploited_vulnerabilities() -> None:
 
 def test_cra_final_report_runs_fourteen_days_from_the_fix() -> None:
     profile = profile_for(Framework.EU_CRA_ART14)
-    fix = NOW - timedelta(days=2)
+    fix = NOW - timedelta(days=1)  # after the KEV listing (yesterday), so the fix sets the clock
     evaluation = _evaluation(
         EXAMPLE_CVE,
         EXAMPLE_PURL,
@@ -135,6 +135,84 @@ def test_operator_recorded_exploitation_starts_cra_clocks_but_cannot_remove_them
 
     denied = _evaluation(EXAMPLE_CVE, EXAMPLE_PURL, actively_exploited=False)
     assert len(compute_clocks(profile, EXAMPLE_CVE, detected, denied)) == 3  # KEV still counts
+
+
+def _listed_on(advisory: Advisory, listed: datetime) -> Advisory:
+    assert advisory.kev is not None
+    kev = advisory.kev.model_copy(update={"date_added": listed.date()})
+    return advisory.model_copy(update={"kev": kev})
+
+
+def test_cra_clocks_start_when_exploitation_became_known_not_at_detection() -> None:
+    profile = profile_for(Framework.EU_CRA_ART14)
+    detected = NOW - timedelta(days=90)  # found long before anyone exploited it
+    listed_today = _listed_on(EXAMPLE_CVE, NOW)
+    clocks = _by_tier(compute_clocks(profile, listed_today, detected, None))
+    warning = clocks["cra_early_warning"]
+    midnight = datetime(2026, 12, 9, tzinfo=UTC)
+    assert warning.basis is ClockBasis.EXPLOITATION_KNOWN
+    assert (warning.basis_at, warning.deadline_at) == (midnight, midnight + timedelta(hours=24))
+    assert warning.presumptions == (
+        "starts when exploitation became known (CISA KEV dateAdded 2026-12-09)",
+    )
+    assert state_at(warning, NOW) is ClockState.DUE_SOON
+    assert state_at(warning, NOW - timedelta(days=1)) is ClockState.CLOCK_NOT_STARTED
+
+    # Detected after the listing: awareness is detection, and nothing moves.
+    fresh = _by_tier(compute_clocks(profile, listed_today, NOW, None))["cra_early_warning"]
+    assert (fresh.basis, fresh.basis_at, fresh.presumptions) == (ClockBasis.DETECTED, NOW, ())
+
+
+def test_operator_exploitation_date_moves_the_clock_and_its_absence_does_not() -> None:
+    profile = profile_for(Framework.EU_CRA_ART14)
+    detected = NOW - timedelta(days=30)
+    learned = NOW - timedelta(hours=2)
+    dated = _evaluation(
+        MODERATE, EXAMPLE_PURL, actively_exploited=True, exploitation_known_at=learned
+    )
+    warning = _by_tier(compute_clocks(profile, MODERATE, detected, dated))["cra_early_warning"]
+    assert (warning.basis, warning.basis_at) == (ClockBasis.EXPLOITATION_KNOWN, learned)
+    assert warning.presumptions == (
+        "starts when exploitation became known (operator exploitation_known_at)",
+    )
+    assert state_at(warning, NOW) is ClockState.DUE_SOON
+
+    undated = _evaluation(MODERATE, EXAMPLE_PURL, actively_exploited=True)
+    strict = _by_tier(compute_clocks(profile, MODERATE, detected, undated))["cra_early_warning"]
+    assert (strict.basis_at, state_at(strict, NOW)) == (detected, ClockState.OVERDUE)
+
+    # KEV listed yesterday, operator knew three days ago: the earlier moment wins.
+    earlier = _evaluation(
+        EXAMPLE_CVE,
+        EXAMPLE_PURL,
+        actively_exploited=True,
+        exploitation_known_at=NOW - timedelta(days=3),
+    )
+    both = _by_tier(compute_clocks(profile, EXAMPLE_CVE, detected, earlier))["cra_early_warning"]
+    assert both.basis_at == NOW - timedelta(days=3)
+
+    with pytest.raises(ValidationError, match="requires actively_exploited"):
+        _evaluation(MODERATE, EXAMPLE_PURL, exploitation_known_at=learned)
+    with pytest.raises(ComplianceInputError, match="future"):
+        future = _evaluation(
+            MODERATE,
+            EXAMPLE_PURL,
+            actively_exploited=True,
+            exploitation_known_at=NOW + timedelta(minutes=1),
+        )
+        validate_evaluation(future, profile, NOW)
+
+
+def test_fda_clock_presumed_from_kev_alone_waits_for_the_listing() -> None:
+    profile = profile_for(Framework.MEDTECH_POSTMARKET)
+    detected = NOW - timedelta(days=90)
+    moderate_listed = _listed_on(EXAMPLE_CVE, NOW).model_copy(
+        update={"severity": MODERATE.severity}
+    )
+    clocks = _by_tier(compute_clocks(profile, moderate_listed, detected, None))
+    communication = clocks["fda_customer_communication"]
+    assert communication.basis is ClockBasis.EXPLOITATION_KNOWN
+    assert communication.deadline_at == datetime(2026, 12, 9, tzinfo=UTC) + timedelta(days=30)
 
 
 def test_operator_exploitation_never_invents_a_kev_due_date() -> None:
@@ -220,7 +298,9 @@ def test_medtech_presumes_uncontrolled_risk_for_kev_and_high_severity_only() -> 
     assert clocks["fda_fix_distributed"].deadline_at == detected + timedelta(days=60)
     assert clocks["fda_customer_communication"].presumptions == (
         "uncontrolled risk presumed: listed in CISA KEV",
+        "uncontrolled risk presumed: CRITICAL severity",
     )
+    assert clocks["fda_customer_communication"].basis is ClockBasis.DETECTED
     assert compute_clocks(profile, MODERATE, detected, None) == ()
 
     controlled = _evaluation(LOG4SHELL, LOG4J_PURL, uncontrolled_risk=False)

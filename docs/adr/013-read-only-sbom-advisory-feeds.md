@@ -42,10 +42,11 @@ to read what the product team declares (its SBOM) and cross-reference public adv
   dossier saying "no findings" because a feed was down would be false evidence. A KEV
   catalog up to 24 h old may be served when CISA is unreachable; the dossier records it as
   stale, with its `catalogVersion`.
-- **"Actively exploited" means KEV-listed.** CRA Article 14 obligations attach to *actively
-  exploited* vulnerabilities, and the KEV catalog is the public, citable signal for that.
-  An operator who knows of exploitation that KEV does not list records
-  `actively_exploited: true` on the finding's evaluation, which starts the same clocks.
+- **"Actively exploited" means KEV-listed or operator-recorded.** CRA Article 14 obligations
+  attach to *actively exploited* vulnerabilities, and the KEV catalog is the public, citable
+  signal for that. An operator who knows of exploitation that KEV does not list records
+  `actively_exploited: true` on the finding's evaluation, optionally with
+  `exploitation_known_at`. That starts the same clocks, from that moment (ADR-014).
   `false` never removes a KEV listing. Every dossier states this rule in its methodology
   section. Exploitation that is neither public nor recorded cannot be seen by this engine.
 - **SBOM boundary models ignore unknown fields.** SBOMs are third-party standard documents

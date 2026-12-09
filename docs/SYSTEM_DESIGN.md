@@ -20,7 +20,7 @@ Aegis-FDE is a multi-tenant **incident and document triage** service:
 6. Every outcome is written to an append-only ledger, and the KPIs come from declarative YAML
    metrics.
 
-Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013, ADR-014):
+Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013 to ADR-015):
 
 1. A tenant posts a signed request carrying its SBOM (CycloneDX or SPDX JSON), a framework
    (EU CRA Art. 14, FedRAMP CR26 VDR or FDA postmarket), and optional operator evaluations.
@@ -33,6 +33,9 @@ Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013, ADR
 5. The signed API, and the console's Compliance tab, serve the exact stored bytes as JSON,
    Markdown or a byte-deterministic ZIP. Live countdowns are recomputed from the stored
    deadlines without calling a feed.
+6. The background worker re-checks each watchlist's stored SBOM against fresh feeds every
+   6 h by default. A new KEV listing therefore starts its clock without a new upload; the
+   clock still counts from the listing date.
 
 ```mermaid
 flowchart LR
@@ -81,8 +84,9 @@ flowchart LR
 | [010](adr/010-offline-regression-evals.md) | 25-case deterministic eval suite through the production workflow, with a golden scorecard | LLM-as-judge in CI | Real traffic available, which enables weekly sampled cases |
 | [011](adr/011-per-tenant-webhook-keys.md) | Per-tenant webhook keys derived by HMAC from a master key; versions (not secrets) in `organizations`; rotation with a grace window | Encrypted stored secrets; Ed25519 request signing | A tenant needs non-repudiation, or master-key rotation without a flag day |
 | [012](adr/012-ed25519-agent-cards.md) | A2A cards signed with Ed25519 detached JWS over the JCS-canonical card; keys fetched only from the card domain's own JWKS | Shared-secret HMAC cards; PyJWT/joserfc; X.509 | A partner needs organizational identity beyond its domain |
-| [013](adr/013-read-only-sbom-advisory-feeds.md) | Compliance inputs are the declared SBOM plus OSV.dev and CISA KEV only: two-host allowlist, no redirects, streaming size caps, fail closed; KEV listing approximates "actively exploited" | Active scanning; fetching tenant SBOM URLs; local OSV mirror | Signed SBOM attestations or VEX become available as inputs |
+| [013](adr/013-read-only-sbom-advisory-feeds.md) | Compliance inputs are the declared SBOM plus OSV.dev and CISA KEV only: two-host allowlist, no redirects, streaming size caps, fail closed; "actively exploited" means KEV-listed or operator-recorded | Active scanning; fetching tenant SBOM URLs; local OSV mirror | Signed SBOM attestations or VEX become available as inputs |
 | [014](adr/014-deterministic-sla-clocks.md) | SLA tiers are cited data (`verified: false`); one pure UTC state machine; detection only moves earlier (merge, `LEAST()`, trigger); canonical dossier bytes in an append-only hash log | Windows hardcoded in code; business-day calendars; stored delta cursors | A regime needs a window kind the four existing ones cannot express |
+| [015](adr/015-unattended-watchlist-rechecks.md) | Uploads store the parsed SBOM, framework and evidence; the worker re-checks due watchlists against fresh OSV/KEV data, paced per pass and per tenant, failing closed; a re-check lands only on the upload revision it read; clocks carry `revised_at` so pollers see additions | Tenant-scheduled re-uploads; storing raw SBOM bytes; a separate scheduler | More than one replica (run re-checks on one) |
 
 ---
 
@@ -286,13 +290,13 @@ erDiagram
   300 near-duplicate vectors, the HNSW graph left 173 of 303 nodes unreachable at every
   `ef_search`. Diverse vectors were 100% reachable.
 
-### 4.0 Compliance ledger (migration 005)
+### 4.0 Compliance ledger (migrations 005 and 006)
 
 | Table | Key | Holds | Invariants |
 |---|---|---|---|
 | `compliance_findings` | `(organization_id, watchlist_id, finding_id)` | First detection, last seen, operator evaluation (JSONB) per (component purl, canonical advisory id) | `first_detected_at` may only decrease: `LEAST()` upsert plus a `BEFORE UPDATE` trigger. When an advisory is renamed (e.g. a GHSA gains a CVE), the new row inherits the earliest detection of every alias |
-| `compliance_watchlists` | `(organization_id, watchlist_id)` | The latest dossier: exact canonical JSON text, its SHA-256, the SBOM's SHA-256, headline counts | Replaced only by a dossier with a later `generated_at` |
-| `compliance_dossier_log` | `id` (+ index on org, watchlist, `generated_at DESC`) | Every dossier hash ever produced | Append-only: row and statement triggers, plus `aegis_app` holds only SELECT and INSERT |
+| `compliance_watchlists` | `(organization_id, watchlist_id)` | The latest dossier: exact canonical JSON text, its SHA-256, the SBOM's SHA-256, headline counts. Since 006, also its source (parsed SBOM, FedRAMP class, evidence) and `inputs_revision` | Replaced only by a dossier with a later `generated_at`. A re-check updates the row only at the revision it read |
+| `compliance_dossier_log` | `id` (+ index on org, watchlist, `generated_at DESC`) | Every dossier hash ever produced, with `origin` (`upload` or `refresh`) | Append-only: row and statement triggers, plus `aegis_app` holds only SELECT and INSERT |
 
 All three tables have FORCE RLS with the same NULL-safe tenant policy, CHECK constraints on
 identifier shape, and no grants for Supabase's `anon` or `authenticated` roles. The
@@ -615,6 +619,10 @@ Trust boundaries, from least to most trusted:
 6. Compliance SLA defaults are checked against cited sources but ship `verified: false`.
    Exploitation known only to the manufacturer, and so absent from KEV, starts CRA clocks only
    once an operator records `actively_exploited: true`; the engine cannot see it (ADR-013).
+7. A watchlist whose stored source stops parsing after an upgrade (say a retired evidence id)
+   is skipped by re-checks with only a log line until its next upload. A clock that
+   disappears, because its component or advisory went away, shows in no countdown delta
+   (ADR-015, ADR-014).
 
 ---
 

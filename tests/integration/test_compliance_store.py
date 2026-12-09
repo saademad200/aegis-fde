@@ -1,4 +1,4 @@
-"""Migration 005 proven live: tenant isolation, never-later detection, append-only hash log."""
+"""Migrations 005-006 proven live: isolation, never-later detection, append-only log, re-checks."""
 
 from __future__ import annotations
 
@@ -20,12 +20,45 @@ from aegis.agents.compliance_compiler import (
 from aegis.domain.compliance.clock import FindingEvaluation, finding_id
 from aegis.domain.compliance.ledger import FindingObservation, StoredDossier
 from aegis.domain.compliance.profiles import Framework
+from aegis.domain.compliance.sbom import Sbom, SbomFormat
+from aegis.domain.compliance.watchlist import WatchlistSource
 from aegis.domain.models import TenantId
 
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
 PURL = "pkg:pypi/examplelib@1.0.0"
 TABLES = ("compliance_findings", "compliance_watchlists", "compliance_dossier_log")
 SHA = "a" * 64
+SOURCE = WatchlistSource(
+    framework=Framework.EU_CRA_ART14,
+    fedramp_class=None,
+    sbom=Sbom(format=SbomFormat.CYCLONEDX, spec_version="1.6", document_sha256=SHA, components=()),
+    evidence={},
+)
+KEV_EMPTY = {  # KEV before CVE-2026-0001 was added (the parser refuses an empty catalog)
+    "catalogVersion": "2026.12.08",
+    "dateReleased": "2026-12-08T00:00:00Z",
+    "vulnerabilities": [{"cveID": "CVE-2020-0001", "dateAdded": "2020-01-01"}],
+}
+KEV_LISTED = {
+    "catalogVersion": "2026.12.09",
+    "dateReleased": "2026-12-09T00:00:00Z",
+    "vulnerabilities": [
+        {"cveID": "CVE-2026-0001", "dateAdded": "2026-12-08", "dueDate": "2026-12-22"}
+    ],
+}
+OSV = {
+    PURL: [
+        {
+            "id": "GHSA-aaaa-bbbb-cccc",
+            "aliases": ["CVE-2026-0001"],
+            "summary": "Unsafe deserialization… in examplelib",
+        }
+    ]
+}
+SBOM = (
+    '{"bomFormat":"CycloneDX","specVersion":"1.6","components":'
+    '[{"name":"examplelib","version":"1.0.0","purl":"pkg:pypi/examplelib@1.0.0"}]}'
+)
 
 
 def _observation(
@@ -82,7 +115,7 @@ async def test_compliance_rows_are_tenant_isolated(pool: AppPool, orgs: tuple[UU
     alpha, beta = TenantId(orgs[0]), TenantId(orgs[1])
     await repo.observe_findings(alpha, "w1", [_observation("CVE-2026-0001")], now=NOW)
     await repo.save_dossier(
-        alpha, _dossier("w1", NOW), sbom_sha256=SHA, findings_total=1, clocks_overdue=0
+        alpha, _dossier("w1", NOW), source=SOURCE, findings_total=1, clocks_overdue=0
     )
     assert await repo.list_watchlists(beta) == []
     assert await repo.latest_dossier(beta, "w1") is None
@@ -106,8 +139,8 @@ async def test_latest_dossier_wins_and_every_hash_is_logged(
     repo = PostgresComplianceRepository(pool)
     tenant = TenantId(orgs[0])
     newer, older = _dossier("w1", NOW, "b" * 64), _dossier("w1", NOW - timedelta(days=1))
-    await repo.save_dossier(tenant, newer, sbom_sha256=SHA, findings_total=3, clocks_overdue=1)
-    await repo.save_dossier(tenant, older, sbom_sha256=SHA, findings_total=2, clocks_overdue=0)
+    await repo.save_dossier(tenant, newer, source=SOURCE, findings_total=3, clocks_overdue=1)
+    await repo.save_dossier(tenant, older, source=SOURCE, findings_total=2, clocks_overdue=0)
     latest = await repo.latest_dossier(tenant, "w1")
     assert latest == newer  # exact bytes, including non-ASCII, round-trip through TEXT
     (summary,) = await repo.list_watchlists(tenant)
@@ -118,31 +151,11 @@ async def test_latest_dossier_wins_and_every_hash_is_logged(
 
 
 async def test_full_compile_against_postgres(pool: AppPool, orgs: tuple[UUID, UUID]) -> None:
-    kev = {
-        "catalogVersion": "2026.12.09",
-        "dateReleased": "2026-12-09T00:00:00Z",
-        "vulnerabilities": [
-            {"cveID": "CVE-2026-0001", "dateAdded": "2026-12-08", "dueDate": "2026-12-22"}
-        ],
-    }
-    osv = {
-        PURL: [
-            {
-                "id": "GHSA-aaaa-bbbb-cccc",
-                "aliases": ["CVE-2026-0001"],
-                "summary": "Unsafe deserialization… in examplelib",
-            }
-        ]
-    }
-    sbom = (
-        '{"bomFormat":"CycloneDX","specVersion":"1.6","components":'
-        '[{"name":"examplelib","version":"1.0.0","purl":"pkg:pypi/examplelib@1.0.0"}]}'
-    )
     repo = PostgresComplianceRepository(pool)
-    compiler = ComplianceCompiler(InMemoryAdvisoryFeed(osv, kev), repo, clock=lambda: NOW)
+    compiler = ComplianceCompiler(InMemoryAdvisoryFeed(OSV, KEV_LISTED), repo, clock=lambda: NOW)
     tenant = TenantId(orgs[0])
     compiled = await compiler.compile(
-        tenant, DossierRequest("gateway", Framework.EU_CRA_ART14, None, sbom)
+        tenant, DossierRequest("gateway", Framework.EU_CRA_ART14, None, SBOM)
     )
     found = await load_verified_dossier(repo, tenant, "gateway")
     assert found is not None
@@ -182,7 +195,7 @@ async def test_dossier_log_is_append_only(
     repo = PostgresComplianceRepository(pool)
     tenant = TenantId(orgs[0])
     await repo.save_dossier(
-        tenant, _dossier("w1", NOW), sbom_sha256=SHA, findings_total=0, clocks_overdue=0
+        tenant, _dossier("w1", NOW), source=SOURCE, findings_total=0, clocks_overdue=0
     )
     statements = (
         "UPDATE compliance_dossier_log SET dossier_sha256 = repeat('c', 64)",
@@ -207,7 +220,7 @@ async def test_check_constraints_reject_malformed_ids(
         await repo.save_dossier(
             TenantId(orgs[0]),
             _dossier("Bad ID!", NOW),
-            sbom_sha256=SHA,
+            source=SOURCE,
             findings_total=0,
             clocks_overdue=0,
         )
@@ -235,3 +248,73 @@ def test_new_tables_force_rls_and_hide_from_postgrest(database: PgDatabase) -> N
                     "SELECT has_table_privilege('aegis_app', %s, %s)", (table, privilege)
                 ).fetchone()
                 assert row is not None and row[0] is False, f"aegis_app can {privilege} {table}"
+
+
+async def test_refresh_replays_the_stored_source_against_fresh_feeds(
+    pool: AppPool, orgs: tuple[UUID, UUID]
+) -> None:
+    repo = PostgresComplianceRepository(pool)
+    alpha, beta = TenantId(orgs[0]), TenantId(orgs[1])
+    upload = ComplianceCompiler(InMemoryAdvisoryFeed(OSV, KEV_EMPTY), repo, clock=lambda: NOW)
+    first = await upload.compile(
+        alpha, DossierRequest("gateway", Framework.EU_CRA_ART14, None, SBOM)
+    )
+    assert first.dossier.findings[0].clocks == ()  # not exploited yet: no CRA obligation
+
+    later = NOW + timedelta(hours=7)
+    (candidate,) = await repo.refresh_candidates(alpha, generated_before=later, limit=10)
+    assert (candidate.watchlist_id, candidate.revision) == ("gateway", 1)
+    assert candidate.source.sbom.document_sha256 == first.dossier.sbom.document_sha256
+    assert [c.purl for c in candidate.source.sbom.components] == [PURL]
+    assert await repo.refresh_candidates(beta, generated_before=later, limit=10) == []
+    assert set(orgs) <= {t.value for t in await repo.list_tenant_ids()}
+
+    recheck = ComplianceCompiler(InMemoryAdvisoryFeed(OSV, KEV_LISTED), repo, clock=lambda: later)
+    refreshed = await recheck.refresh(alpha, candidate)
+    assert refreshed is not None
+    clocks = {c.tier_id: c for c in refreshed.dossier.findings[0].clocks}
+    assert set(clocks) == {"cra_early_warning", "cra_notification", "cra_final_report"}
+    assert clocks["cra_early_warning"].revised_at == later  # new since the upload
+    found = await load_verified_dossier(repo, alpha, "gateway")
+    assert found is not None and found[1].dossier_sha256 == refreshed.dossier_sha256
+
+    async with tenant_transaction(pool, alpha) as conn:
+        cur = await conn.execute(
+            "SELECT origin, sbom_sha256 FROM compliance_dossier_log ORDER BY id"
+        )
+        rows = [(r["origin"], r["sbom_sha256"]) for r in await cur.fetchall()]
+    sbom_sha = first.dossier.sbom.document_sha256
+    assert rows == [("upload", sbom_sha), ("refresh", sbom_sha)]
+
+
+async def test_refresh_never_lands_over_a_newer_upload(
+    pool: AppPool, orgs: tuple[UUID, UUID]
+) -> None:
+    repo = PostgresComplianceRepository(pool)
+    tenant = TenantId(orgs[0])
+    await repo.save_dossier(
+        tenant, _dossier("w1", NOW), source=SOURCE, findings_total=0, clocks_overdue=0
+    )
+    (stale,) = await repo.refresh_candidates(
+        tenant, generated_before=NOW + timedelta(hours=1), limit=5
+    )
+    newer = _dossier("w1", NOW + timedelta(minutes=5), "b" * 64)
+    await repo.save_dossier(tenant, newer, source=SOURCE, findings_total=0, clocks_overdue=0)
+
+    late = _dossier("w1", NOW + timedelta(minutes=10), "c" * 64)
+    assert not await repo.save_refreshed_dossier(
+        tenant, late, revision=stale.revision, findings_total=0, clocks_overdue=0
+    )
+    assert await repo.latest_dossier(tenant, "w1") == newer
+    behind = _dossier("w1", NOW + timedelta(minutes=1), "d" * 64)  # current revision, older
+    assert not await repo.save_refreshed_dossier(
+        tenant, behind, revision=stale.revision + 1, findings_total=0, clocks_overdue=0
+    )
+
+    async with tenant_transaction(pool, tenant) as conn:
+        await conn.execute("UPDATE compliance_watchlists SET sbom_document = NULL")
+    # A watchlist with no stored source (written before migration 006) is never re-checked.
+    assert (
+        await repo.refresh_candidates(tenant, generated_before=NOW + timedelta(days=1), limit=5)
+        == []
+    )

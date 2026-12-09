@@ -4,18 +4,25 @@ Both apply the same domain merge (`plan_upserts`). Postgres additionally enforce
 invariants in the schema (migration 005): a trigger rejects any UPDATE that moves
 `first_detected_at` later, and the dossier hash log rejects UPDATE, DELETE and TRUNCATE. Every
 statement runs in `tenant_transaction`, so FORCE ROW LEVEL SECURITY scopes it to one tenant.
+The one exception, `list_tenant_ids`, reads the tenant registry (see postgres_store).
+
+Uploads store the watchlist's source and bump its revision. Re-checks (ADR-015) save only
+against the revision they read, and are logged with origin `refresh`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Final
 from uuid import UUID
 
+import structlog
 from psycopg.rows import DictRow
+from pydantic import ValidationError
 
 from aegis.adapters.postgres_store import AppPool, tenant_transaction
 from aegis.domain.compliance.clock import FindingEvaluation
@@ -27,7 +34,10 @@ from aegis.domain.compliance.ledger import (
     plan_upserts,
     related_ids,
 )
+from aegis.domain.compliance.watchlist import RefreshCandidate, WatchlistSource
 from aegis.domain.models import TenantId
+
+log = structlog.get_logger(__name__)
 
 MAX_WATCHLISTS_LISTED: Final = 100
 
@@ -36,8 +46,13 @@ class InMemoryComplianceRepository:
     def __init__(self) -> None:
         self._findings: dict[tuple[UUID, str, str], StoredFinding] = {}
         self._dossiers: dict[tuple[UUID, str], tuple[StoredDossier, WatchlistSummary]] = {}
-        self.log: list[tuple[UUID, str, str]] = []  # (tenant, watchlist, dossier sha256)
+        self._sources: dict[tuple[UUID, str], tuple[WatchlistSource, int]] = {}
+        # (tenant, watchlist, dossier sha256, origin)
+        self.log: list[tuple[UUID, str, str, str]] = []
         self._lock = asyncio.Lock()
+
+    async def list_tenant_ids(self) -> Sequence[TenantId]:
+        return [TenantId(org) for org in sorted({org for org, _ in self._dossiers})]
 
     async def observe_findings(
         self,
@@ -72,7 +87,7 @@ class InMemoryComplianceRepository:
         tenant: TenantId,
         dossier: StoredDossier,
         *,
-        sbom_sha256: str,
+        source: WatchlistSource,
         findings_total: int,
         clocks_overdue: int,
     ) -> None:
@@ -80,16 +95,62 @@ class InMemoryComplianceRepository:
             key = (tenant.value, dossier.watchlist_id)
             current = self._dossiers.get(key)
             if current is None or current[0].generated_at <= dossier.generated_at:
-                summary = WatchlistSummary(
-                    watchlist_id=dossier.watchlist_id,
-                    framework=dossier.framework,
-                    dossier_sha256=dossier.dossier_sha256,
-                    generated_at=dossier.generated_at,
-                    findings_total=findings_total,
-                    clocks_overdue=clocks_overdue,
-                )
-                self._dossiers[key] = (dossier, summary)
-            self.log.append((tenant.value, dossier.watchlist_id, dossier.dossier_sha256))
+                self._store(key, dossier, findings_total, clocks_overdue)
+                revision = self._sources[key][1] if key in self._sources else 0
+                self._sources[key] = (source, revision + 1)
+            self.log.append((tenant.value, dossier.watchlist_id, dossier.dossier_sha256, "upload"))
+
+    async def save_refreshed_dossier(
+        self,
+        tenant: TenantId,
+        dossier: StoredDossier,
+        *,
+        revision: int,
+        findings_total: int,
+        clocks_overdue: int,
+    ) -> bool:
+        async with self._lock:
+            key = (tenant.value, dossier.watchlist_id)
+            current = self._dossiers.get(key)
+            stored = self._sources.get(key)
+            if current is None or stored is None or stored[1] != revision:
+                return False
+            if current[0].generated_at > dossier.generated_at:
+                return False
+            self._store(key, dossier, findings_total, clocks_overdue)
+            self.log.append((tenant.value, dossier.watchlist_id, dossier.dossier_sha256, "refresh"))
+            return True
+
+    def _store(
+        self,
+        key: tuple[UUID, str],
+        dossier: StoredDossier,
+        findings_total: int,
+        clocks_overdue: int,
+    ) -> None:
+        summary = WatchlistSummary(
+            watchlist_id=dossier.watchlist_id,
+            framework=dossier.framework,
+            dossier_sha256=dossier.dossier_sha256,
+            generated_at=dossier.generated_at,
+            findings_total=findings_total,
+            clocks_overdue=clocks_overdue,
+        )
+        self._dossiers[key] = (dossier, summary)
+
+    async def refresh_candidates(
+        self, tenant: TenantId, *, generated_before: datetime, limit: int
+    ) -> Sequence[RefreshCandidate]:
+        due = [
+            RefreshCandidate(
+                watchlist_id, source, revision, self._dossiers[(org, watchlist_id)][0].generated_at
+            )
+            for (org, watchlist_id), (source, revision) in self._sources.items()
+            if org == tenant.value
+            and self._dossiers[(org, watchlist_id)][0].generated_at < generated_before
+        ]
+        due.sort(key=lambda c: (c.generated_at, c.watchlist_id))
+        return due[:limit]
 
     async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None:
         found = self._dossiers.get((tenant.value, watchlist_id))
@@ -120,9 +181,11 @@ RETURNING finding_id, component_purl, advisory_id, first_detected_at, evaluation
 _UPSERT_WATCHLIST: Final = """
 INSERT INTO compliance_watchlists AS cw
     (organization_id, watchlist_id, framework, dossier_json, dossier_sha256, sbom_sha256,
-     generated_at, findings_total, clocks_overdue)
+     generated_at, findings_total, clocks_overdue, fedramp_class, sbom_document, evidence,
+     inputs_revision)
 VALUES (%(org)s, %(watchlist)s, %(framework)s, %(json)s, %(sha)s, %(sbom)s,
-        %(generated)s, %(findings)s, %(overdue)s)
+        %(generated)s, %(findings)s, %(overdue)s, %(fedramp_class)s, %(sbom_document)s::jsonb,
+        %(evidence)s::jsonb, 1)
 ON CONFLICT (organization_id, watchlist_id) DO UPDATE SET
     framework = EXCLUDED.framework,
     dossier_json = EXCLUDED.dossier_json,
@@ -130,17 +193,59 @@ ON CONFLICT (organization_id, watchlist_id) DO UPDATE SET
     sbom_sha256 = EXCLUDED.sbom_sha256,
     generated_at = EXCLUDED.generated_at,
     findings_total = EXCLUDED.findings_total,
-    clocks_overdue = EXCLUDED.clocks_overdue
+    clocks_overdue = EXCLUDED.clocks_overdue,
+    fedramp_class = EXCLUDED.fedramp_class,
+    sbom_document = EXCLUDED.sbom_document,
+    evidence = EXCLUDED.evidence,
+    inputs_revision = cw.inputs_revision + 1
 WHERE cw.generated_at <= EXCLUDED.generated_at
+"""
+
+# A re-check lands only on the revision it read, and never over a newer dossier.
+_SAVE_REFRESHED: Final = """
+UPDATE compliance_watchlists SET
+    dossier_json = %(json)s,
+    dossier_sha256 = %(sha)s,
+    generated_at = %(generated)s,
+    findings_total = %(findings)s,
+    clocks_overdue = %(overdue)s
+WHERE watchlist_id = %(watchlist)s
+  AND inputs_revision = %(revision)s
+  AND generated_at <= %(generated)s
+RETURNING sbom_sha256
 """
 
 _APPEND_LOG: Final = """
 INSERT INTO compliance_dossier_log
     (organization_id, watchlist_id, framework, dossier_sha256, sbom_sha256, generated_at,
-     findings_total, clocks_overdue)
+     findings_total, clocks_overdue, origin)
 VALUES (%(org)s, %(watchlist)s, %(framework)s, %(sha)s, %(sbom)s, %(generated)s,
-        %(findings)s, %(overdue)s)
+        %(findings)s, %(overdue)s, %(origin)s)
 """
+
+_REFRESH_CANDIDATES: Final = """
+SELECT watchlist_id, framework, fedramp_class, sbom_document, evidence, inputs_revision,
+       generated_at
+FROM compliance_watchlists
+WHERE sbom_document IS NOT NULL AND generated_at < %s
+ORDER BY generated_at, watchlist_id
+LIMIT %s
+"""
+
+
+def _dossier_params(
+    tenant: TenantId, dossier: StoredDossier, findings_total: int, clocks_overdue: int
+) -> dict[str, object]:
+    return {
+        "org": tenant.value,
+        "watchlist": dossier.watchlist_id,
+        "framework": dossier.framework,
+        "json": dossier.dossier_json.decode("utf-8"),
+        "sha": dossier.dossier_sha256,
+        "generated": dossier.generated_at,
+        "findings": findings_total,
+        "overdue": clocks_overdue,
+    }
 
 
 def _stored_finding(row: DictRow) -> StoredFinding:
@@ -194,29 +299,83 @@ class PostgresComplianceRepository:
             )
             return {row["finding_id"]: _stored_finding(row) for row in await cur.fetchall()}
 
+    async def list_tenant_ids(self) -> Sequence[TenantId]:
+        # Documented exception: `organizations` is the tenant registry (no tenant column, no RLS).
+        async with self._pool.connection() as conn:
+            cur = await conn.execute("SELECT id FROM organizations ORDER BY id")
+            return [TenantId(row["id"]) for row in await cur.fetchall()]
+
     async def save_dossier(
         self,
         tenant: TenantId,
         dossier: StoredDossier,
         *,
-        sbom_sha256: str,
+        source: WatchlistSource,
         findings_total: int,
         clocks_overdue: int,
     ) -> None:
         params = {
-            "org": tenant.value,
-            "watchlist": dossier.watchlist_id,
-            "framework": dossier.framework,
-            "json": dossier.dossier_json.decode("utf-8"),
-            "sha": dossier.dossier_sha256,
-            "sbom": sbom_sha256,
-            "generated": dossier.generated_at,
-            "findings": findings_total,
-            "overdue": clocks_overdue,
+            **_dossier_params(tenant, dossier, findings_total, clocks_overdue),
+            "sbom": source.sbom.document_sha256,
+            "fedramp_class": source.fedramp_class.value if source.fedramp_class else None,
+            "sbom_document": json.dumps(source.sbom_document(), separators=(",", ":")),
+            "evidence": json.dumps(source.evidence_document(), separators=(",", ":")),
+            "origin": "upload",
         }
         async with tenant_transaction(self._pool, tenant) as conn:
             await conn.execute(_UPSERT_WATCHLIST, params)
             await conn.execute(_APPEND_LOG, params)
+
+    async def save_refreshed_dossier(
+        self,
+        tenant: TenantId,
+        dossier: StoredDossier,
+        *,
+        revision: int,
+        findings_total: int,
+        clocks_overdue: int,
+    ) -> bool:
+        params = {
+            **_dossier_params(tenant, dossier, findings_total, clocks_overdue),
+            "revision": revision,
+            "origin": "refresh",
+        }
+        async with tenant_transaction(self._pool, tenant) as conn:
+            cur = await conn.execute(_SAVE_REFRESHED, params)
+            row = await cur.fetchone()
+            if row is None:
+                return False
+            await conn.execute(_APPEND_LOG, {**params, "sbom": row["sbom_sha256"]})
+            return True
+
+    async def refresh_candidates(
+        self, tenant: TenantId, *, generated_before: datetime, limit: int
+    ) -> Sequence[RefreshCandidate]:
+        async with tenant_transaction(self._pool, tenant) as conn:
+            cur = await conn.execute(_REFRESH_CANDIDATES, (generated_before, limit))
+            rows = await cur.fetchall()
+        candidates: list[RefreshCandidate] = []
+        for row in rows:
+            try:
+                source = WatchlistSource.parse(
+                    framework=row["framework"],
+                    fedramp_class=row["fedramp_class"],
+                    sbom_document=row["sbom_document"],
+                    evidence_document=row["evidence"],
+                )
+            except (ValidationError, ValueError):
+                # Written by an older model this code no longer reads: wait for an upload.
+                log.warning("compliance_source_unreadable", watchlist_id=row["watchlist_id"])
+                continue
+            candidates.append(
+                RefreshCandidate(
+                    watchlist_id=row["watchlist_id"],
+                    source=source,
+                    revision=row["inputs_revision"],
+                    generated_at=row["generated_at"],
+                )
+            )
+        return candidates
 
     async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None:
         async with tenant_transaction(self._pool, tenant) as conn:

@@ -43,7 +43,7 @@ from aegis.protocols.tenant_auth import (
 from aegis.security.jws import JWKS_PATH
 from aegis.semantic.compiler import compile_metric_sql
 from aegis.semantic.registry import MetricRole
-from aegis.worker import run_worker_forever
+from aegis.worker import run_compliance_refresh_forever, run_worker_forever
 
 __all__ = ["AUTH_FAILED", "canonical_get_payload", "create_app"]
 
@@ -93,26 +93,35 @@ def create_app(container: Container | None = None, settings: Settings | None = N
             )
             app.state.container = ctr
             stop = asyncio.Event()
-            worker: asyncio.Task[None] | None = None
+            tasks: list[asyncio.Task[None]] = []
             if ctr.settings.worker_enabled:
-                worker = asyncio.create_task(
-                    run_worker_forever(
-                        ctr.store,
-                        ctr.workflow,
-                        stop=stop,
-                        poll_interval_s=ctr.settings.worker_poll_interval_s,
-                    ),
-                    name="aegis-outbox-worker",
+                tasks.append(
+                    asyncio.create_task(
+                        run_worker_forever(
+                            ctr.store,
+                            ctr.workflow,
+                            stop=stop,
+                            poll_interval_s=ctr.settings.worker_poll_interval_s,
+                        ),
+                        name="aegis-outbox-worker",
+                    )
                 )
+                if ctr.compliance_refresher is not None:
+                    tasks.append(
+                        asyncio.create_task(
+                            run_compliance_refresh_forever(ctr.compliance_refresher, stop=stop),
+                            name="aegis-compliance-refresh",
+                        )
+                    )
             try:
                 yield
             finally:
                 stop.set()
-                if worker is not None:
+                for task in tasks:
                     try:
-                        await asyncio.wait_for(worker, timeout=WORKER_SHUTDOWN_TIMEOUT_S)
+                        await asyncio.wait_for(task, timeout=WORKER_SHUTDOWN_TIMEOUT_S)
                     except TimeoutError:
-                        worker.cancel()
+                        task.cancel()
 
     app = FastAPI(title="Aegis-FDE Platform API", version=__version__, lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=500)

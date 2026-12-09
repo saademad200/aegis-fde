@@ -11,8 +11,9 @@ outcome is written to an append-only audit ledger.
 It also compiles **read-only compliance evidence**. An uploaded SBOM is cross-referenced with
 OSV.dev and the CISA KEV catalog, and every finding gets deterministic regulatory SLA clocks
 (EU CRA Article 14, FedRAMP CR26, FDA postmarket guidance). The result is a SHA-256-hashed
-dossier with a gap checklist, exportable as JSON, Markdown or a self-verifying ZIP. Nothing is
-ever scanned or probed.
+dossier with a gap checklist, exportable as JSON, Markdown or a self-verifying ZIP. Stored
+watchlists are re-checked against the feeds every few hours, so a CVE that CISA adds to KEV
+starts its clock without a new upload. Nothing is ever scanned or probed.
 
 [![CI](https://img.shields.io/badge/CI-ruff%20%C2%B7%20mypy%20--strict%20%C2%B7%20pytest-blue)](.github/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
@@ -152,6 +153,13 @@ ships `verified: false`: the defaults were checked against the primary sources o
 ([ADR-014](docs/adr/014-deterministic-sla-clocks.md)). `scripts/feed_canary.py` checks the
 live feeds against the production parsers, and runs daily in CI.
 
+With `AEGIS_WORKER_ENABLED=true`, the server re-checks each watchlist's stored SBOM against
+fresh OSV and KEV data once its dossier is older than `AEGIS_COMPLIANCE_REFRESH_INTERVAL_S`
+(default 6 h; `0` turns re-checks off). A re-check never replaces a newer upload's dossier,
+and each one is hashed into the log with origin `refresh`. Clocks it adds reach the
+countdown API as `previous: null`, even when their basis is earlier than your `since`
+([ADR-015](docs/adr/015-unattended-watchlist-rechecks.md)).
+
 ## API
 
 | Method | Path | Auth | Purpose |
@@ -165,7 +173,7 @@ live feeds against the production parsers, and runs daily in CI.
 | `POST` | `/api/v1/compliance/watchlists/{id}/dossiers` | Tenant HMAC over `timestamp.body` | Compile a dossier from an SBOM → `201 {dossier_sha256, summary, dossier}` |
 | `GET` | `/api/v1/compliance/watchlists?organization_id=` | Tenant HMAC over `GET {path}?{query}` | Latest dossier per watchlist |
 | `GET` | `/api/v1/compliance/watchlists/{id}/dossier?organization_id=&format=json\|md\|zip` | Tenant HMAC over `GET {path}?{query}` | The exact stored bytes (`X-Aegis-Dossier-SHA256`), Markdown, or a deterministic ZIP |
-| `GET` | `/api/v1/compliance/watchlists/{id}/countdowns?organization_id=&since=` | Tenant HMAC over `GET {path}?{query}` | Live clock states, plus state changes since `since` (stateless) |
+| `GET` | `/api/v1/compliance/watchlists/{id}/countdowns?organization_id=&since=` | Tenant HMAC over `GET {path}?{query}` | Live clock states, plus changes since `since`: state changes, and clocks added or revised (`previous: null`) |
 | `GET` | `/console/{organization_id}` | Basic (console token) | Operator console (Operations and Compliance tabs) |
 
 Every tenant signs with **its own key** (`whsec_...`), derived from the server's master key
@@ -202,8 +210,8 @@ uv run python scripts/tenant_key.py rotate --org <uuid> --admin-url <superuser d
 | `tests/unit` | FSM paths and step ceiling, guardrails, RRF and knapsack, token bucket and pacing, provider adapters (`httpx.MockTransport`: retries, circuit breaker, key in header, tolerant parsing) |
 | `tests/api` | Signature-before-parse, size cap, idempotent replay, tenant-scoped reads, console auth, CSP, XSS escaping, payload budget |
 | `tests/evals` | 25 synthetic cases through the production workflow. The golden scorecard covers state accuracy, injection block rate, schema validity, grounding rate and p95. |
-| `tests/compliance` | SBOM parsing and bounds, CVSS v3 scores against the specification, OSV/KEV merge and schema drift, every clock state and framework rule, ledger merges across advisory renames, canonical and reproducible dossiers, escaped exports, feed allowlist, redirects, size caps and ETag/stale behaviour (`respx`), signed API and console tab |
-| `tests/integration` | Real Postgres: RLS isolation and `WITH CHECK`, append-only ledger and dossier log, never-later detection trigger, revoked Supabase roles, `SKIP LOCKED`, backoff and dead-lettering, stale-lock recovery, HNSW starvation under RLS, KPI parity |
+| `tests/compliance` | SBOM parsing and bounds, CVSS v3 scores against the specification, OSV/KEV merge and schema drift, every clock state and framework rule, ledger merges across advisory renames, canonical and reproducible dossiers, escaped exports, feed allowlist, redirects, size caps and ETag/stale behaviour (`respx`), signed API and console tab, unattended re-checks (pacing, tenant rotation, outages, uploads winning, clocks dated by revision) |
+| `tests/integration` | Real Postgres: RLS isolation and `WITH CHECK`, append-only ledger and dossier log, never-later detection trigger, re-checks that never overwrite a newer upload, revoked Supabase roles, `SKIP LOCKED`, backoff and dead-lettering, stale-lock recovery, HNSW starvation under RLS, KPI parity |
 | `tests/architecture`, `tests/semantic`, `tests/security` | Layering, agent tool and topic caps, the compliance read-only boundary (no model, no network outside the feed adapter, no processes), YAML DAG and golden KPIs, HMAC and SSRF controls |
 
 CI runs ruff (lint and format), `mypy --strict`, the full suite, an integration job on a
@@ -215,17 +223,17 @@ daily and opens an issue if OSV or KEV drift.
 ```text
 src/aegis/
 ├── domain/        models (FSM, value objects), algorithms (RRF, knapsack, token bucket), errors
-│   └── compliance/  sbom, cvss, advisories, profiles, clock, ledger, dossier, countdown, export
+│   └── compliance/  sbom, cvss, advisories, profiles, clock, ledger, dossier, countdown, export, watchlist
 ├── ports/         typing.Protocol interfaces: LLMProvider, EmbeddingProvider, HybridRetriever, TriageStore, AdvisoryFeed, ComplianceRepository
 ├── adapters/      postgres_store, gemini_adapter, gemini_ollama, resilience, fake_adapters, advisory_feeds, compliance_store
-├── agents/        triage_workflow (grounded FSM), compliance_compiler, manifests (<10 tools/topics)
+├── agents/        triage_workflow (grounded FSM), compliance_compiler, compliance_refresh, manifests (<10 tools/topics)
 ├── semantic/      YAML registry (Kahn DAG check) and RLS-safe SQL compiler
 ├── security/      webhook HMAC, untrusted-data sandbox, SSRF guard
 ├── protocols/     rest_api, tenant_auth, compliance_api, console, compliance_console (+ templates/static), mcp_server (read-only), a2a_card
 ├── evals/         scorecard formulas and harness
 ├── worker.py      outbox worker loop
 └── bootstrap.py   explicit composition root (no DI framework)
-migrations/        001 schema · 002 RLS hardening and app role · 003 tenant outbox index · 004 webhook key versions · 005 compliance SLA ledger
+migrations/        001 schema · 002 RLS hardening and app role · 003 tenant outbox index · 004 webhook key versions · 005 compliance SLA ledger · 006 watchlist re-checks
 config/semantic/   metrics.yaml (governed KPIs)
 scripts/           seed_demo · send_triage · compile_dossier · feed_canary · tenant_key · a2a_keygen · measure_footprint · bootstrap.sh
 docs/              SYSTEM_DESIGN.md · adr/ · benchmarks/ · plans/

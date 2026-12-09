@@ -8,6 +8,7 @@
     SBOM {{ dossier.sbom.format }} {{ dossier.sbom.spec_version }} ({{ dossier.sbom.components_queryable }}/{{ dossier.sbom.components_total }} components matchable) ·
     KEV {{ dossier.sources.kev_catalog_version }}{% if dossier.sources.kev_stale %} <span class="pill t-warn">stale cache</span>{% endif %}
   </p>
+  <p class="small muted">{{ recheck_note }}</p>
   <p class="exports">
     <a class="btn" href="/console/{{ org_id }}/compliance/{{ watchlist_id }}/export/zip" download>Evidence ZIP</a>
     <a class="btn" href="/console/{{ org_id }}/compliance/{{ watchlist_id }}/export/json" download>JSON</a>

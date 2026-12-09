@@ -253,6 +253,7 @@ def test_console_compliance_tab(client: TestClient) -> None:
     assert 'class="seg t-bad"' in html  # one 30-day FDA clock is overdue
     assert "Overdue" in html and "Needs input" in html
     assert "/export/zip" in html and "sha256" in html
+    assert "Automatic re-checks are off" in html  # the test app runs no background worker
     assert page.headers["Content-Security-Policy"].startswith("default-src 'self'")
     assert len(gzip.compress(page.content)) < 50_000
 

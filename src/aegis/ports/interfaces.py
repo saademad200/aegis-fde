@@ -18,6 +18,7 @@ from aegis.domain.compliance.ledger import (
     StoredFinding,
     WatchlistSummary,
 )
+from aegis.domain.compliance.watchlist import RefreshCandidate, WatchlistSource
 from aegis.domain.models import (
     ClaimedJob,
     EnqueueResult,
@@ -115,7 +116,12 @@ class AdvisoryFeed(Protocol):
 
 
 class ComplianceRepository(Protocol):
-    """Tenant-scoped finding ledger, latest dossier per watchlist, append-only hash log."""
+    """Tenant-scoped finding ledger, latest dossier per watchlist, append-only hash log.
+
+    Every method except `list_tenant_ids` executes inside a tenant-scoped transaction.
+    """
+
+    async def list_tenant_ids(self) -> Sequence[TenantId]: ...
 
     async def observe_findings(
         self,
@@ -131,10 +137,30 @@ class ComplianceRepository(Protocol):
         tenant: TenantId,
         dossier: StoredDossier,
         *,
-        sbom_sha256: str,
+        source: WatchlistSource,
         findings_total: int,
         clocks_overdue: int,
-    ) -> None: ...
+    ) -> None:
+        """Store an uploaded dossier and what it was compiled from; bumps the revision."""
+        ...
+
+    async def save_refreshed_dossier(
+        self,
+        tenant: TenantId,
+        dossier: StoredDossier,
+        *,
+        revision: int,
+        findings_total: int,
+        clocks_overdue: int,
+    ) -> bool:
+        """Store a re-checked dossier only if `revision` is still current. True if stored."""
+        ...
+
+    async def refresh_candidates(
+        self, tenant: TenantId, *, generated_before: datetime, limit: int
+    ) -> Sequence[RefreshCandidate]:
+        """Watchlists with a stored source and a dossier older than `generated_before`."""
+        ...
 
     async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None: ...
 

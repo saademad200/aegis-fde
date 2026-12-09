@@ -243,7 +243,9 @@ def build_dossier(
     ledger: Mapping[str, StoredFinding],
     evidence: Mapping[str, EvidenceAttestation],
     now: datetime,
+    previous: ComplianceDossier | None = None,
 ) -> ComplianceDossier:
+    """Build one dossier. `previous` (this watchlist's last dossier) dates each clock's revision."""
     unknown = sorted(set(evidence) - attested_artifact_ids(profile.framework))
     if unknown:
         raise ComplianceInputError(f"Unknown evidence artifacts: {', '.join(unknown)}")
@@ -254,11 +256,13 @@ def build_dossier(
         if purl is not None:
             first_component.setdefault(purl, component)
 
+    before = _clocks_by_key(previous)
     findings: list[Finding] = []
     for match in lookup.matches:
         fid = finding_id(match.component_purl, match.advisory.advisory_id)
         stored = ledger[fid]
         detected = effective_detection(stored.first_detected_at, stored.evaluation)
+        clocks = compute_clocks(profile, match.advisory, detected, stored.evaluation)
         findings.append(
             Finding(
                 finding_id=fid,
@@ -267,7 +271,7 @@ def build_dossier(
                 advisory=match.advisory,
                 detected_at=detected,
                 evaluation=stored.evaluation,
-                clocks=compute_clocks(profile, match.advisory, detected, stored.evaluation),
+                clocks=tuple(_dated(c, before.get((fid, c.tier_id)), now) for c in clocks),
             )
         )
     findings.sort(key=lambda f: _urgency_key(f))
@@ -293,6 +297,18 @@ def build_dossier(
         summary=_summary(findings, now),
         methodology=_methodology(profile, sbom_info, lookup.sources, now),
     )
+
+
+def _clocks_by_key(dossier: ComplianceDossier | None) -> dict[tuple[str, str], SlaClock]:
+    if dossier is None:
+        return {}
+    return {(f.finding_id, c.tier_id): c for f in dossier.findings for c in f.clocks}
+
+
+def _dated(clock: SlaClock, before: SlaClock | None, now: datetime) -> SlaClock:
+    unchanged = before is not None and before.revised_at is not None and before.same_timing(clock)
+    revised = before.revised_at if unchanged and before is not None else now
+    return clock.model_copy(update={"revised_at": revised})
 
 
 def canonical_bytes(dossier: ComplianceDossier) -> bytes:
@@ -435,7 +451,9 @@ def _methodology(
         "scanned or probed.",
         "'Actively exploited' means listed in the CISA KEV catalog (version "
         f"{sources.kev_catalog_version}) or recorded by the operator as actively_exploited. "
-        "Exploitation that is neither cannot be seen by this engine.",
+        "Exploitation that is neither cannot be seen by this engine. Obligations that exist "
+        "only because of exploitation start when it became known: a KEV listing from 00:00 UTC "
+        "on its dateAdded, an operator record from exploitation_known_at or else detection.",
         "Deadlines apply the profile embedded in this document. Tiers with verified=false are "
         f"defaults checked against the cited sources on {DEFAULTS_CHECKED_ON}; the deploying "
         "organization must confirm them before an audit relies on them.",

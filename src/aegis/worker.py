@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from dataclasses import asdict
 from typing import Final
 
 import structlog
 
+from aegis.agents.compliance_refresh import ComplianceRefresher
 from aegis.agents.triage_workflow import TriageWorkflow
 from aegis.domain.models import ClaimedJob, TenantId, WorkflowRun
 from aegis.ports.interfaces import TriageStore
@@ -21,6 +23,9 @@ log = structlog.get_logger(__name__)
 
 STALE_LOCK_SECONDS: Final = 300
 MAINTENANCE_EVERY_CYCLES: Final = 30
+# How often the compliance loop looks for due watchlists (ADR-015). Which watchlists are due
+# is set by `compliance_refresh_interval_s`; this only bounds how late a due one is noticed.
+COMPLIANCE_REFRESH_CHECK_S: Final = 300.0
 
 
 async def process_job(
@@ -86,3 +91,21 @@ async def run_worker_forever(
         if processed == 0:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=poll_interval_s)
+
+
+async def run_compliance_refresh_forever(
+    refresher: ComplianceRefresher,
+    *,
+    stop: asyncio.Event,
+    check_every_s: float = COMPLIANCE_REFRESH_CHECK_S,
+) -> None:
+    """Re-check due watchlists until `stop`. Its own task, so slow feeds never delay triage."""
+    while not stop.is_set():
+        try:
+            report = await refresher.run_once()
+            if report.checked:
+                log.info("compliance_refresh_pass", **asdict(report))
+        except Exception:  # a DB blip must never kill the loop; the next pass retries
+            log.exception("compliance_refresh_pass_failed")
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=check_every_s)
