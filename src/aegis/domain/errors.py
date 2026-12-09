@@ -51,3 +51,11 @@ class InsecureDatabaseRoleError(AegisDomainError):
 
 class EmbeddingDimensionError(AegisDomainError):
     """Raised when an embedding is not exactly EMBEDDING_DIM finite float16-safe values."""
+
+
+class ComplianceInputError(AegisDomainError):
+    """Raised when an SBOM, evaluation or evidence input cannot be used (maps to 422)."""
+
+
+class AdvisoryFeedUnavailableError(AegisDomainError):
+    """Raised when OSV or the CISA KEV catalog cannot be read; compliance fails closed (503)."""

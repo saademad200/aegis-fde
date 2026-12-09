@@ -1,0 +1,55 @@
+{% extends "console/base.html" %}
+{% block title %}{{ watchlist_id }} · Compliance · Aegis Console{% endblock %}
+{% block content %}
+<section aria-labelledby="dz-h">
+  <h2 id="dz-h">{{ watchlist_id }} · {{ dossier.profile.title }}</h2>
+  <p class="small muted">
+    Dossier generated {{ dossier.generated_at.strftime("%Y-%m-%d %H:%M UTC") }} ·
+    SBOM {{ dossier.sbom.format }} {{ dossier.sbom.spec_version }} ({{ dossier.sbom.components_queryable }}/{{ dossier.sbom.components_total }} components matchable) ·
+    KEV {{ dossier.sources.kev_catalog_version }}{% if dossier.sources.kev_stale %} <span class="pill t-warn">stale cache</span>{% endif %}
+  </p>
+  <p class="exports">
+    <a class="btn" href="/console/{{ org_id }}/compliance/{{ watchlist_id }}/export/zip" download>Evidence ZIP</a>
+    <a class="btn" href="/console/{{ org_id }}/compliance/{{ watchlist_id }}/export/json" download>JSON</a>
+    <a class="btn" href="/console/{{ org_id }}/compliance/{{ watchlist_id }}/export/md" download>Markdown</a>
+    <span class="small muted">sha256 <code>{{ dossier_sha256 }}</code></span>
+  </p>
+</section>
+
+<section aria-labelledby="clk-h">
+  <h2 id="clk-h">SLA clocks</h2>
+  <form class="filters" method="get" action="/console/{{ org_id }}/compliance/{{ watchlist_id }}">
+    <label>State <select name="state"><option value="">Any</option>{% for s in states %}<option value="{{ s }}"{% if filter.state and filter.state.value == s %} selected{% endif %}>{{ label[s] }}</option>{% endfor %}</select></label>
+    <label>Severity <select name="severity"><option value="">Any</option>{% for s in severities %}<option value="{{ s }}"{% if filter.severity and filter.severity.value == s %} selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
+    <label>KEV <select name="kev"><option value="">Any</option><option value="yes"{% if filter.kev == "yes" %} selected{% endif %}>Listed</option><option value="no"{% if filter.kev == "no" %} selected{% endif %}>Not listed</option></select></label>
+    <label>Search <input type="search" name="q" value="{{ filter.q }}" maxlength="100" placeholder="purl, advisory or rule"></label>
+    <button type="submit" class="btn">Filter</button>
+  </form>
+  <div hx-get="/console/{{ org_id }}/compliance/{{ watchlist_id }}/partials/clocks{% if filter_query %}?{{ filter_query }}{% endif %}" hx-trigger="every 60s" hx-swap="innerHTML">
+    {% include "console/_compliance_clocks.html" %}
+  </div>
+</section>
+
+<section aria-labelledby="gap-h">
+  <h2 id="gap-h">Evidence checklist</h2>
+  <table>
+    <thead><tr><th>Status</th><th>Artifact</th><th>Requirement</th><th>Source</th><th>Detail</th></tr></thead>
+    <tbody>
+    {% for gap in dossier.gaps %}
+      <tr>
+        <td><span class="pill {% if gap.status.value == 'PRESENT' %}t-ok{% elif gap.status.value == 'PARTIAL' %}t-warn{% else %}t-bad{% endif %}">{{ gap.status.value }}</span></td>
+        <td>{{ gap.title }}</td>
+        <td><a href="{{ gap.citation_url }}" rel="noopener noreferrer" target="_blank">{{ gap.rule_ref }}</a></td>
+        <td class="muted">{{ gap.source.value }}</td>
+        <td class="summary">{{ gap.detail }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section aria-labelledby="meth-h">
+  <h2 id="meth-h">Method and limits</h2>
+  <ul class="small muted">{% for note in dossier.methodology %}<li>{{ note }}</li>{% endfor %}</ul>
+</section>
+{% endblock %}

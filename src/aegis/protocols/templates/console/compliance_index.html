@@ -1,0 +1,27 @@
+{% extends "console/base.html" %}
+{% block title %}Compliance · Aegis Console{% endblock %}
+{% block content %}
+<section aria-labelledby="wl-h">
+  <h2 id="wl-h">Compliance watchlists</h2>
+  {% if watchlists %}
+  <table class="num">
+    <thead><tr><th>Watchlist</th><th>Framework</th><th class="r">Findings</th><th class="r">Overdue</th><th>Generated (UTC)</th><th>Dossier SHA-256</th></tr></thead>
+    <tbody>
+    {% for w in watchlists %}
+      <tr>
+        <td><a href="/console/{{ org_id }}/compliance/{{ w.watchlist_id }}">{{ w.watchlist_id }}</a></td>
+        <td>{{ w.framework }}</td>
+        <td class="r">{{ w.findings_total }}</td>
+        <td class="r">{% if w.clocks_overdue %}<span class="pill t-bad">{{ w.clocks_overdue }}</span>{% else %}0{% endif %}</td>
+        <td>{{ w.generated_at.strftime("%Y-%m-%d %H:%M") }}</td>
+        <td><code title="{{ w.dossier_sha256 }}">{{ w.dossier_sha256[:12] }}…</code></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="muted small">Overdue counts are as of each dossier's generation; open a watchlist for live countdowns.</p>
+  {% else %}
+  <p class="muted">No dossiers yet. Compile one with <code>POST /api/v1/compliance/watchlists/{id}/dossiers</code>.</p>
+  {% endif %}
+</section>
+{% endblock %}

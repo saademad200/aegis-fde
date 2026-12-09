@@ -46,6 +46,16 @@ class Settings(BaseSettings):
     # Per-tenant intake ceiling for the durable triage endpoint.
     intake_rpm_per_tenant: int = Field(default=60, ge=1, le=10_000)
 
+    # Compliance evidence (ADR-013): read-only OSV + CISA KEV. "disabled" makes compile
+    # requests fail with 503 rather than report "no findings". SBOMs ride in a signed JSON
+    # body, so their cap is separate from the 64 KB triage cap.
+    advisory_feed: Literal["live", "disabled"] = "live"
+    compliance_max_body_bytes: int = Field(
+        default=4 * 1024 * 1024, ge=64 * 1024, le=16 * 1024 * 1024
+    )
+    # Each compile fans out to OSV, so it has its own, tighter per-tenant budget.
+    compliance_rpm_per_tenant: int = Field(default=6, ge=1, le=600)
+
     # Security. Per-tenant webhook keys are derived from this master key (ADR-011);
     # tenants receive their derived `whsec_...` key, never the master.
     webhook_master_key: SecretStr = SecretStr(_DEV_WEBHOOK_MASTER_KEY)

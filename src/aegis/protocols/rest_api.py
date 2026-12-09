@@ -2,11 +2,7 @@
 
 Intake order is deliberate: size cap -> tenant HMAC over the raw bytes -> parse -> tenant
 match -> rate limit -> transactional enqueue. Unauthenticated input is never parsed.
-
-Authentication (ADR-011): the tenant is named in `X-Aegis-Organization` and its signature is
-checked with that tenant's derived key, so one tenant's key can never act for another. The
-check order (headers -> timestamp window -> key lookup -> HMAC) and a dummy verification for
-unknown tenants keep responses identical whether or not an organization exists.
+Authentication lives in `tenant_auth` (ADR-011); compliance routes in `compliance_api`.
 """
 
 from __future__ import annotations
@@ -15,12 +11,12 @@ import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Final
+from typing import Any, Final
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -29,16 +25,27 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from aegis import __version__
 from aegis.bootstrap import Container, open_runtime
 from aegis.config import Settings
-from aegis.domain.errors import IdempotencyConflictError, SecurityViolationError
-from aegis.domain.models import RunState, TenantId, WebhookKeyState
+from aegis.domain.errors import IdempotencyConflictError
+from aegis.domain.models import RunState
 from aegis.protocols.a2a_card import CARD_PATH
+from aegis.protocols.compliance_api import build_compliance_router
+from aegis.protocols.compliance_console import build_compliance_console_router
 from aegis.protocols.console import STATIC_DIR, build_console_router
+from aegis.protocols.tenant_auth import (
+    AUTH_FAILED,
+    ContainerDep,
+    OrganizationHeader,
+    SignatureHeader,
+    TimestampHeader,
+    authenticate_tenant,
+    canonical_get_payload,
+)
 from aegis.security.jws import JWKS_PATH
-from aegis.security.webhook import check_timestamp_window
-from aegis.security.webhook_keys import verify_tenant_signature
 from aegis.semantic.compiler import compile_metric_sql
 from aegis.semantic.registry import MetricRole
 from aegis.worker import run_worker_forever
+
+__all__ = ["AUTH_FAILED", "canonical_get_payload", "create_app"]
 
 MAX_BODY_BYTES: Final = 64 * 1024
 WORKER_SHUTDOWN_TIMEOUT_S: Final = 10.0
@@ -73,57 +80,6 @@ class RunResponse(BaseModel):
     total_tokens: int
     structured_output: dict[str, Any] | None
     created_at: datetime
-
-
-def get_container(request: Request) -> Container:
-    container: Container = request.app.state.container
-    return container
-
-
-ContainerDep = Annotated[Container, Depends(get_container)]
-TimestampHeader = Annotated[int | None, Header(alias="X-Aegis-Timestamp")]
-SignatureHeader = Annotated[str | None, Header(alias="X-Aegis-Signature")]
-OrganizationHeader = Annotated[str | None, Header(alias="X-Aegis-Organization")]
-AUTH_FAILED: Final = "Invalid webhook HMAC signature"
-
-
-async def _authenticate(
-    ctr: Container,
-    organization: str | UUID | None,
-    timestamp: int | None,
-    signature: str | None,
-    signed: bytes,
-) -> TenantId:
-    """Resolve and authenticate the calling tenant, or raise 401 without revealing why."""
-    if organization is None or timestamp is None or signature is None:
-        raise HTTPException(status_code=401, detail="Missing signature headers")
-    try:
-        org = organization if isinstance(organization, UUID) else UUID(organization)
-    except ValueError as exc:
-        raise HTTPException(status_code=401, detail=AUTH_FAILED) from exc
-    try:
-        # Stale requests are rejected before the lookup, so they never reveal org existence.
-        check_timestamp_window(timestamp)
-        keys = await ctr.tenant_keys.get_webhook_keys(org)
-        # Unknown tenants still pay for a full verification against a key nobody holds.
-        verify_tenant_signature(
-            master_key=ctr.settings.webhook_master_key.get_secret_value(),
-            keys=keys or WebhookKeyState(organization_id=org, current_version=1),
-            timestamp=timestamp,
-            signed=signed,
-            provided_signature=signature,
-            now=datetime.now(UTC),
-        )
-        if keys is None:
-            raise SecurityViolationError(AUTH_FAILED)
-    except SecurityViolationError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
-    return TenantId(org)
-
-
-def canonical_get_payload(method: str, path: str, query: str) -> bytes:
-    """Bytes signed for body-less requests: binds the signature to the exact resource."""
-    return f"{method.upper()} {path}?{query}".encode()
 
 
 def create_app(container: Container | None = None, settings: Settings | None = None) -> FastAPI:
@@ -176,6 +132,8 @@ def create_app(container: Container | None = None, settings: Settings | None = N
 
     app.mount("/static", StaticFiles(directory=Path(STATIC_DIR)), name="static")
     app.include_router(build_console_router())
+    app.include_router(build_compliance_router())
+    app.include_router(build_compliance_console_router())
 
     @app.get("/health")
     async def health(ctr: ContainerDep) -> dict[str, str]:
@@ -235,7 +193,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         raw = await request.body()
         if len(raw) > MAX_BODY_BYTES:
             raise HTTPException(status_code=413, detail="Request body too large")
-        tenant = await _authenticate(  # before any parsing
+        tenant = await authenticate_tenant(  # before any parsing
             ctr, x_aegis_organization, x_aegis_timestamp, x_aegis_signature, raw
         )
         try:
@@ -272,7 +230,7 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         x_aegis_signature: SignatureHeader = None,
     ) -> RunResponse:
         signed = canonical_get_payload("GET", request.url.path, request.url.query)
-        tenant = await _authenticate(
+        tenant = await authenticate_tenant(
             ctr, organization_id, x_aegis_timestamp, x_aegis_signature, signed
         )
         view = await ctr.store.get_run(tenant, run_id)

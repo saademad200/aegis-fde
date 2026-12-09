@@ -7,9 +7,17 @@ coupling and no DI framework: `bootstrap.py` wires concrete adapters explicitly.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
+from aegis.domain.compliance.advisories import AdvisoryLookup
+from aegis.domain.compliance.ledger import (
+    FindingObservation,
+    StoredDossier,
+    StoredFinding,
+    WatchlistSummary,
+)
 from aegis.domain.models import (
     ClaimedJob,
     EnqueueResult,
@@ -94,3 +102,40 @@ class TenantKeyRegistry(Protocol):
     """Which webhook key versions each tenant may sign with (ADR-011). No secrets inside."""
 
     async def get_webhook_keys(self, organization_id: UUID) -> WebhookKeyState | None: ...
+
+
+class AdvisoryFeed(Protocol):
+    """Read-only public vulnerability data for exact package versions (ADR-013).
+
+    Implementations must fail closed: raise AdvisoryFeedUnavailableError rather than return an
+    empty lookup when a feed cannot be read, because "no findings" is evidence.
+    """
+
+    async def lookup(self, purls: Sequence[str]) -> AdvisoryLookup: ...
+
+
+class ComplianceRepository(Protocol):
+    """Tenant-scoped finding ledger, latest dossier per watchlist, append-only hash log."""
+
+    async def observe_findings(
+        self,
+        tenant: TenantId,
+        watchlist_id: str,
+        observations: Sequence[FindingObservation],
+        *,
+        now: datetime,
+    ) -> Mapping[str, StoredFinding]: ...
+
+    async def save_dossier(
+        self,
+        tenant: TenantId,
+        dossier: StoredDossier,
+        *,
+        sbom_sha256: str,
+        findings_total: int,
+        clocks_overdue: int,
+    ) -> None: ...
+
+    async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None: ...
+
+    async def list_watchlists(self, tenant: TenantId) -> Sequence[WatchlistSummary]: ...

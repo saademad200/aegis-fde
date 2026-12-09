@@ -5,7 +5,7 @@
 HMAC-SHA256 keyed with a high-entropy master key is a PRF, so derived keys are independent
 per (tenant, version). Nothing secret is stored: a database dump reveals no keys, and a
 tenant's key rotates by bumping its version. Verification order is chosen so responses do
-not reveal whether an organization exists (see `rest_api._authenticate`).
+not reveal whether an organization exists (see `tenant_auth.authenticate_tenant`).
 """
 
 from __future__ import annotations

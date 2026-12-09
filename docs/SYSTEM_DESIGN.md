@@ -20,6 +20,20 @@ Aegis-FDE is a multi-tenant **incident and document triage** service:
 6. Every outcome is written to an append-only ledger, and the KPIs come from declarative YAML
    metrics.
 
+Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013, ADR-014):
+
+1. A tenant posts a signed request carrying its SBOM (CycloneDX or SPDX JSON), a framework
+   (EU CRA Art. 14, FedRAMP CR26 VDR or FDA postmarket), and optional operator evaluations.
+2. Aegis queries OSV.dev for the SBOM's exact package versions and the CISA KEV catalog for
+   exploitation status. These two hosts are its only outbound calls, and both fail closed.
+3. Detection times come from a per-tenant ledger in which they can only move earlier.
+4. Each finding gets the framework's SLA clocks. The dossier adds a gap checklist and a
+   methodology section, is serialized canonically, and is SHA-256-hashed into an append-only
+   log.
+5. The signed API, and the console's Compliance tab, serve the exact stored bytes as JSON,
+   Markdown or a byte-deterministic ZIP. Live countdowns are recomputed from the stored
+   deadlines without calling a feed.
+
 ```mermaid
 flowchart LR
     subgraph Customer
@@ -67,6 +81,8 @@ flowchart LR
 | [010](adr/010-offline-regression-evals.md) | 25-case deterministic eval suite through the production workflow, with a golden scorecard | LLM-as-judge in CI | Real traffic available, which enables weekly sampled cases |
 | [011](adr/011-per-tenant-webhook-keys.md) | Per-tenant webhook keys derived by HMAC from a master key; versions (not secrets) in `organizations`; rotation with a grace window | Encrypted stored secrets; Ed25519 request signing | A tenant needs non-repudiation, or master-key rotation without a flag day |
 | [012](adr/012-ed25519-agent-cards.md) | A2A cards signed with Ed25519 detached JWS over the JCS-canonical card; keys fetched only from the card domain's own JWKS | Shared-secret HMAC cards; PyJWT/joserfc; X.509 | A partner needs organizational identity beyond its domain |
+| [013](adr/013-read-only-sbom-advisory-feeds.md) | Compliance inputs are the declared SBOM plus OSV.dev and CISA KEV only: two-host allowlist, no redirects, streaming size caps, fail closed; KEV listing approximates "actively exploited" | Active scanning; fetching tenant SBOM URLs; local OSV mirror | Signed SBOM attestations or VEX become available as inputs |
+| [014](adr/014-deterministic-sla-clocks.md) | SLA tiers are cited data (`verified: false`); one pure UTC state machine; detection only moves earlier (merge, `LEAST()`, trigger); canonical dossier bytes in an append-only hash log | Windows hardcoded in code; business-day calendars; stored delta cursors | A regime needs a window kind the four existing ones cannot express |
 
 ---
 
@@ -269,6 +285,18 @@ erDiagram
 - **Ingest rule, learned from testing:** dedupe near-identical chunks before embedding. With
   300 near-duplicate vectors, the HNSW graph left 173 of 303 nodes unreachable at every
   `ef_search`. Diverse vectors were 100% reachable.
+
+### 4.0 Compliance ledger (migration 005)
+
+| Table | Key | Holds | Invariants |
+|---|---|---|---|
+| `compliance_findings` | `(organization_id, watchlist_id, finding_id)` | First detection, last seen, operator evaluation (JSONB) per (component purl, canonical advisory id) | `first_detected_at` may only decrease: `LEAST()` upsert plus a `BEFORE UPDATE` trigger. When an advisory is renamed (e.g. a GHSA gains a CVE), the new row inherits the earliest detection of every alias |
+| `compliance_watchlists` | `(organization_id, watchlist_id)` | The latest dossier: exact canonical JSON text, its SHA-256, the SBOM's SHA-256, headline counts | Replaced only by a dossier with a later `generated_at` |
+| `compliance_dossier_log` | `id` (+ index on org, watchlist, `generated_at DESC`) | Every dossier hash ever produced | Append-only: row and statement triggers, plus `aegis_app` holds only SELECT and INSERT |
+
+All three tables have FORCE RLS with the same NULL-safe tenant policy, CHECK constraints on
+identifier shape, and no grants for Supabase's `anon` or `authenticated` roles. The
+application role cannot DELETE or TRUNCATE any of them.
 
 ### 4.1 Exact index catalogue
 
@@ -525,6 +553,10 @@ Trust boundaries, from least to most trusted:
 5. Operator → console: Basic auth plus CSP.
 6. Partner agent → A2A delegation: its card's Ed25519 signature, verified only against keys
    fetched from the card's own domain over HTTPS (ADR-012).
+7. Public advisory feeds → compliance dossier: OSV and KEV responses are parsed fail-closed
+   into typed records, ids are pattern-checked before entering a URL, and summaries are
+   escaped when rendered. Advisory text never reaches a model; an architecture test enforces
+   this (ADR-013).
 
 ### 10.2 OWASP Top 10 for LLM Applications (2025)
 
@@ -551,10 +583,10 @@ Trust boundaries, from least to most trusted:
 | **API4 Unrestricted resource consumption** | Body cap, token buckets, pagination limits (`limit=25`) | See LLM10 |
 | **API5 Broken function-level authorisation** | No admin endpoints. The console needs a separate token and returns 404 when disabled. The metric compiler enforces `MetricRole`. | Console auth is one shared token; per-operator SSO comes later |
 | **API6 Unrestricted access to sensitive business flows** | Idempotency keys stop duplicate runs; the intake bucket limits each tenant | — |
-| **API7 SSRF** | No user-controlled URLs. Provider base URLs come only from settings. | — |
+| **API7 SSRF** | No user-controlled URLs. Provider base URLs come only from settings. The advisory feed reaches two constant hosts through an allowlist, never follows redirects, and percent-encodes pattern-checked advisory ids into its paths. SBOMs are request bodies, never fetched from a URL. | — |
 | **API8 Security misconfiguration** | <ul><li>Production rejects default or short secrets.</li><li>Startup rejects superuser and BYPASSRLS roles.</li><li>Security headers: `nosniff`, `no-referrer`, CSP and `frame-ancestors 'none'` on the console.</li><li>Supabase `anon`/`authenticated` revoked.</li></ul> | — |
 | **API9 Improper inventory management** | One versioned surface (`/api/v1`); OpenAPI generated from code; the console is excluded from the schema | — |
-| **API10 Unsafe consumption of APIs** | Partner JWKS fetched fail-closed (HTTPS, SSRF guard with DNS check, no redirects, 64 KB cap, Ed25519 keys only). Vendor responses parsed by tolerant readers into typed results; empty or blocked candidates treated as schema-invalid; retry taxonomy (429 → retry without breaker, 5xx → retry and count, other 4xx → fail) | — |
+| **API10 Unsafe consumption of APIs** | OSV and KEV are read through streaming size caps (8 MiB batch, 2 MiB record, 16 MiB catalog), bounded pagination and a 2,000-record ceiling. Schema drift fails the compile with 503 rather than dropping findings, and a daily canary catches drift first. Partner JWKS fetched fail-closed (HTTPS, SSRF guard with DNS check, no redirects, 64 KB cap, Ed25519 keys only). Vendor responses parsed by tolerant readers into typed results; empty or blocked candidates treated as schema-invalid; retry taxonomy (429 → retry without breaker, 5xx → retry and count, other 4xx → fail) | — |
 
 ### 10.4 STRIDE summary
 
@@ -563,6 +595,7 @@ Trust boundaries, from least to most trusted:
 | Spoofing | Forged agent card from a partner | Ed25519 JWS, verified against the claimed domain's JWKS only; card-supplied key URLs ignored |
 | Spoofing | Forged webhook, or one tenant acting as another | Per-tenant derived HMAC key + timestamp window; body tenant must equal the authenticated tenant |
 | Tampering | Editing the audit trail | Append-only ledger (triggers + grants) |
+| Tampering | Re-dating detection to extend a regulatory deadline, or editing an issued dossier | `LEAST()` upsert + never-later trigger; stored bytes re-hashed on every read; append-only dossier hash log |
 | Repudiation | "The system decided this without evidence" | Ledger row per run: model, prompt version, grounding score, flags, decision snapshot |
 | Information disclosure | Tenant A reads tenant B's chunks | FORCE RLS + NOBYPASSRLS + startup guard |
 | Denial of service | Webhook floods, LLM quota exhaustion | Buckets, caps, breaker, dead letter |
@@ -579,6 +612,9 @@ Trust boundaries, from least to most trusted:
 4. Hash-pinned installs (`uv sync --locked`) in the deploy pipeline.
 5. A2A trust is bound to the partner's domain through TLS; organizational identity beyond the
    domain (X.509 or mTLS) is the ADR-012 exit path.
+6. Compliance SLA defaults are checked against cited sources but ship `verified: false`.
+   Exploitation known only to the manufacturer, and so absent from KEV, starts CRA clocks only
+   once an operator records `actively_exploited: true`; the engine cannot see it (ADR-013).
 
 ---
 

@@ -10,7 +10,11 @@
 </head>
 <body>
 <header class="bar">
-  <strong>Aegis</strong><span class="muted">ops &amp; eval console</span>
+  <strong>Aegis</strong><span class="muted">console</span>
+  <nav class="tabs" aria-label="Console sections">
+    <a href="/console/{{ org_id }}"{% if tab != "compliance" %} aria-current="page"{% endif %}>Operations</a>
+    <a href="/console/{{ org_id }}/compliance"{% if tab == "compliance" %} aria-current="page"{% endif %}>Compliance</a>
+  </nav>
   <code class="tenant" title="Tenant">{{ org_id }}</code>
 </header>
 <main>{% block content %}{% endblock %}</main>

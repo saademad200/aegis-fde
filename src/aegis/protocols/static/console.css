@@ -16,3 +16,24 @@ th{color:var(--mute);font-weight:500;font-size:.8rem}
 .s-completed{color:var(--ok)}.s-escalated{color:var(--warn)}.s-failed{color:var(--bad)}
 .muted{color:var(--mute)}.small{font-size:.8rem}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85em}
+.tabs{display:flex;gap:.25rem;margin-left:1rem}
+.tabs a{color:var(--mute);text-decoration:none;padding:.15rem .55rem;border-radius:4px}
+.tabs a[aria-current=page]{color:var(--fg);background:var(--panel);border:1px solid var(--line)}
+a{color:#8ab4f8}
+.num td,.num th{font-variant-numeric:tabular-nums}.r{text-align:right;white-space:nowrap}
+.strip{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:.5rem;padding:0;margin:0 0 .75rem}
+.seg{background:var(--panel);border:1px solid var(--line);border-top:3px solid var(--line);border-radius:6px;padding:.5rem .7rem;display:flex;flex-direction:column}
+.seg .value{font-size:1.3rem;font-variant-numeric:tabular-nums}.seg.zero{opacity:.55}
+.seg.t-bad{border-top-color:var(--bad)}.seg.t-bad .value{color:var(--bad)}
+.seg.t-warn{border-top-color:var(--warn)}.seg.t-warn .value{color:var(--warn)}
+.seg.t-ok{border-top-color:var(--ok)}.seg.t-ok .value{color:var(--ok)}
+.seg.t-idle .value{color:var(--mute)}.seg.next{border-top-color:var(--fg)}
+.pill{font-size:.72rem;padding:.08rem .4rem;border-radius:4px;border:1px solid var(--line);white-space:nowrap}
+.pill.t-bad{color:var(--bad);border-color:var(--bad)}.pill.t-warn{color:var(--warn);border-color:var(--warn)}
+.pill.t-ok{color:var(--ok);border-color:var(--ok)}.pill.t-idle{color:var(--mute)}
+.filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end;margin:0 0 .75rem}
+.filters label{display:flex;flex-direction:column;gap:.2rem;color:var(--mute);font-size:.75rem}
+select,input,.btn{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:.3rem .5rem}
+.btn{cursor:pointer;text-decoration:none;display:inline-block}.btn:hover{border-color:var(--mute)}
+.exports{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.purl{word-break:break-all}

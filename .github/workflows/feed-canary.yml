@@ -1,0 +1,44 @@
+name: Advisory feed canary
+
+# Daily schema-drift check of OSV.dev and the CISA KEV catalog (ADR-013). The compliance
+# parsers fail closed on drift; this finds out before a customer compile does.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: true
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+      - name: Install dependencies
+        run: uv sync
+      - name: Check live OSV and KEV against the production parsers
+        run: uv run python scripts/feed_canary.py
+      - name: Open an issue on failure (once, until closed)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Advisory feed canary failed"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq 'length')
+          if [ "$open" = "0" ]; then
+            gh issue create --title "$title" --body "The daily OSV/KEV schema check failed: $RUN_URL
+
+          Compliance compiles fail closed (503) until the parsers in \`src/aegis/domain/compliance/advisories.py\` match the feeds again."
+          fi

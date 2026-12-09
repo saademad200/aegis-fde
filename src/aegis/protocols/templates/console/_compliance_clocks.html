@@ -1,0 +1,30 @@
+<ul class="strip" aria-label="Clock states as of {{ as_of }}">
+  {% for state, count in counts.items() %}
+  <li class="seg t-{{ tone[state] }}{% if count == 0 %} zero{% endif %}"><span class="value">{{ count }}</span><span class="label">{{ label[state] }}</span></li>
+  {% endfor %}
+  <li class="seg next"><span class="value">{{ next_deadline }}</span><span class="label">Next deadline</span></li>
+</ul>
+{% if rows %}
+<table class="num">
+  <thead><tr><th>State</th><th>Remaining</th><th>Deadline (UTC)</th><th>Obligation</th><th>Advisory</th><th>Severity</th><th>KEV</th><th>Component</th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td><span class="pill t-{{ tone[row.state.value] }}">{{ label[row.state.value] }}</span></td>
+      <td class="r">{{ row.countdown }}</td>
+      <td>{% if row.deadline_at %}{{ row.deadline_at.strftime("%Y-%m-%d %H:%M") }}{% else %}-{% endif %}</td>
+      <td><span title="{{ row.force }}">{{ row.rule_ref }}</span>{% if row.note %}<div class="small muted">{{ row.note }}</div>{% endif %}{% if row.presumptions %}<div class="small muted">Presumed: {{ row.presumptions | join("; ") }}</div>{% endif %}</td>
+      <td><code>{{ row.advisory_id }}</code><div class="small muted summary">{{ row.summary }}</div></td>
+      <td>{{ row.severity }}{% if row.cvss_score is not none %} <span class="muted">{{ "%.1f" | format(row.cvss_score) }}</span>{% endif %}</td>
+      <td>{% if row.kev %}<span class="pill t-bad">KEV</span>{% else %}-{% endif %}</td>
+      <td><code class="purl" title="{{ row.component_purl }}">{{ row.component_purl }}</code>{% if row.fixed_versions %}<div class="small muted">fixed in {{ row.fixed_versions | join(", ") }}</div>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="small muted">Showing {{ rows | length }} of {{ rows_matching }} matching clocks ({{ rows_total }} total){% if rows_matching > max_rows %}; narrow the filter to see the rest{% endif %}. As of {{ as_of }}.</p>
+{% elif rows_total %}
+<p class="muted">No clocks match this filter ({{ rows_total }} total).</p>
+{% else %}
+<p class="muted">No timed obligations: no SBOM component matched an advisory that this framework times.</p>
+{% endif %}

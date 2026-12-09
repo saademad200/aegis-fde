@@ -10,6 +10,11 @@ from typing import Final
 
 import httpx
 
+from aegis.adapters.advisory_feeds import OsvKevAdvisoryFeed, UnavailableAdvisoryFeed
+from aegis.adapters.compliance_store import (
+    InMemoryComplianceRepository,
+    PostgresComplianceRepository,
+)
 from aegis.adapters.fake_adapters import (
     FAKE_MODEL_ID,
     DeterministicFakeLLM,
@@ -27,11 +32,14 @@ from aegis.adapters.postgres_store import (
     verify_database,
 )
 from aegis.adapters.tenant_keys import CachedTenantKeyRegistry, InMemoryTenantKeyRegistry
+from aegis.agents.compliance_compiler import ComplianceCompiler
 from aegis.agents.triage_workflow import TriageWorkflow, grounding_threshold_from_catalog
 from aegis.config import Settings
 from aegis.domain.algorithms import TenantTokenBucket
 from aegis.domain.errors import ConfigurationError
 from aegis.ports.interfaces import (
+    AdvisoryFeed,
+    ComplianceRepository,
     EmbeddingProvider,
     HybridRetriever,
     LLMProvider,
@@ -60,6 +68,9 @@ class Container:
     mcp_gateway: ReadOnlyMCPGateway
     agent_card: AgentCard
     a2a_jwks: Jwks
+    compliance_repo: ComplianceRepository
+    compliance: ComplianceCompiler
+    compliance_rate_limiter: TenantTokenBucket
 
 
 def _provider_bucket(cfg: Settings) -> TenantTokenBucket:
@@ -131,6 +142,8 @@ def assemble(
     llm: LLMProvider,
     embedder: EmbeddingProvider,
     tenant_keys: TenantKeyRegistry,
+    advisories: AdvisoryFeed,
+    compliance_repo: ComplianceRepository,
 ) -> Container:
     workflow = TriageWorkflow(
         retriever,
@@ -155,6 +168,12 @@ def assemble(
         mcp_gateway=ReadOnlyMCPGateway(catalog=catalog),
         agent_card=build_agent_card(cfg),
         a2a_jwks=build_jwks(cfg.a2a_signer().jwk, cfg.a2a_retired_jwks()),
+        compliance_repo=compliance_repo,
+        compliance=ComplianceCompiler(advisories, compliance_repo),
+        compliance_rate_limiter=TenantTokenBucket(
+            rate_per_second=cfg.compliance_rpm_per_tenant / 60.0,
+            burst_capacity=float(cfg.compliance_rpm_per_tenant),
+        ),
     )
 
 
@@ -167,8 +186,13 @@ def build_container(
     llm: LLMProvider | None = None,
     embedder: EmbeddingProvider | None = None,
     tenant_keys: TenantKeyRegistry | None = None,
+    advisories: AdvisoryFeed | None = None,
+    compliance_repo: ComplianceRepository | None = None,
 ) -> Container:
-    """Synchronous in-memory assembly for tests and offline demos (no network, no database)."""
+    """Synchronous in-memory assembly for tests and offline demos (no network, no database).
+
+    Without an injected feed, compliance compiles fail closed (503): there is no network here.
+    """
     cfg = settings or Settings()
     if cfg.storage_backend != "memory":
         raise ConfigurationError("build_container is memory-only; use open_runtime for Postgres")
@@ -182,7 +206,15 @@ def build_container(
         llm=llm or build_llm(cfg, None, bucket),
         embedder=embedder or build_embedder(cfg, None, bucket),
         tenant_keys=tenant_keys or InMemoryTenantKeyRegistry(auto_provision=True),
+        advisories=advisories or UnavailableAdvisoryFeed(),
+        compliance_repo=compliance_repo or InMemoryComplianceRepository(),
     )
+
+
+def build_advisory_feed(cfg: Settings, client: httpx.AsyncClient) -> AdvisoryFeed:
+    if cfg.advisory_feed == "disabled":
+        return UnavailableAdvisoryFeed()
+    return OsvKevAdvisoryFeed(client)
 
 
 @asynccontextmanager
@@ -206,6 +238,7 @@ async def open_runtime(
         retriever: HybridRetriever
         store: TriageStore
         tenant_keys: TenantKeyRegistry
+        compliance_repo: ComplianceRepository
         if cfg.storage_backend == "postgres":
             pool = create_pool(cfg)
             await pool.open(wait=True, timeout=30.0)
@@ -216,10 +249,12 @@ async def open_runtime(
             tenant_keys = CachedTenantKeyRegistry(
                 PostgresTenantKeyRegistry(pool), ttl_seconds=cfg.tenant_key_cache_ttl_s
             )
+            compliance_repo = PostgresComplianceRepository(pool)
         else:
             retriever = InMemoryHybridRetriever()
             store = InMemoryTriageStore(catalog)
             tenant_keys = InMemoryTenantKeyRegistry(auto_provision=True)
+            compliance_repo = InMemoryComplianceRepository()
         yield assemble(
             cfg,
             catalog,
@@ -228,4 +263,6 @@ async def open_runtime(
             llm=llm,
             embedder=embedder,
             tenant_keys=tenant_keys,
+            advisories=build_advisory_feed(cfg, client),
+            compliance_repo=compliance_repo,
         )

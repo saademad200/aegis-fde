@@ -8,6 +8,12 @@ decision. The decision **completes only if every citation was actually retrieved
 confidence clears a governed threshold**. Everything else is escalated to a human, and every
 outcome is written to an append-only audit ledger.
 
+It also compiles **read-only compliance evidence**. An uploaded SBOM is cross-referenced with
+OSV.dev and the CISA KEV catalog, and every finding gets deterministic regulatory SLA clocks
+(EU CRA Article 14, FedRAMP CR26, FDA postmarket guidance). The result is a SHA-256-hashed
+dossier with a gap checklist, exportable as JSON, Markdown or a self-verifying ZIP. Nothing is
+ever scanned or probed.
+
 [![CI](https://img.shields.io/badge/CI-ruff%20%C2%B7%20mypy%20--strict%20%C2%B7%20pytest-blue)](.github/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Postgres](https://img.shields.io/badge/PostgreSQL-17%20%2B%20pgvector%200.8-336791)
@@ -32,6 +38,7 @@ POST /api/v1/triage  ──HMAC──▶  202 {run_id}           (durable: outbo
 | **Hallucination** | The run completes only when all cited chunk ids were retrieved and confidence is at least the `min_confidence` set in `config/semantic/metrics.yaml`. |
 | **Governed KPIs** | Metrics are declared in YAML, validated (Pydantic and a Kahn DAG check), and compiled to parameterised, tenant-scoped SQL. A golden test proves SQL and in-memory results agree. |
 | **Bounded agents** | A deterministic FSM with at most 6 steps. Agent manifests have fewer than 10 tools and topics, enforced by tests. MCP access is read-only. |
+| **Compliance evidence** | Inputs are the tenant's declared SBOM plus public OSV and KEV data, never a scan; the feed adapter reaches exactly two hosts and fails closed (503). Clocks are pure functions of UTC time, with cited defaults shipped as `verified: false`. Detection can only move earlier (domain merge, `LEAST()` upsert, trigger). Dossiers are canonical JSON, hashed into an append-only log. |
 | **$0 footprint** | 75 MB RSS. About 6.6 KB per chunk on disk, so about 51k chunks fit in 400 MB. Hybrid query p95 is 18 ms (measured, see [footprint.json](docs/benchmarks/footprint.json)). |
 
 The full design is in **[docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)**, with decision records
@@ -117,10 +124,33 @@ switching `AEGIS_EMBEDDING_PROVIDER`. The live eval runs the 25 cases against Ol
 ### 5. Operator console
 
 Set `AEGIS_CONSOLE_TOKEN` and open `http://127.0.0.1:8000/console/<organization_id>`. Any
-username works with the token as the password. It shows governed KPI tiles, recent runs and
-the latest eval scorecard. The console is server-rendered (Jinja2 + vendored htmx), works
-without JavaScript, is under 50 KB gzipped, and runs under a strict CSP. Without a token it
-returns 404.
+username works with the token as the password. The **Operations** tab shows governed KPI
+tiles, recent runs and the latest eval scorecard. The **Compliance** tab shows each
+watchlist's SLA strip (crimson: overdue or due within 72 h; amber: due within 14 days or met
+late; emerald: met), a filterable traceability table and one-click ZIP, JSON and Markdown
+exports. The console is server-rendered (Jinja2 + vendored htmx), works without JavaScript,
+is under 50 KB gzipped, and runs under a strict CSP. Without a token it returns 404.
+
+### 6. Compliance evidence dossiers
+
+```bash
+uv run python scripts/compile_dossier.py --org 00000000-0000-4000-8000-000000000001 \
+    --watchlist pump-gateway --framework EU_CRA_ART14 --sbom bom.cdx.json --out dossier.zip
+unzip dossier.zip -d dossier && (cd dossier && sha256sum -c SHA256SUMS)
+```
+
+Frameworks are `EU_CRA_ART14`, `MEDTECH_POSTMARKET` and `FEDRAMP_CR26_VDR` (with
+`--fedramp-class b|c|d`). The SBOM may be CycloneDX 1.2–1.6 or SPDX 2.2/2.3 JSON. Optional
+`--evaluations` supplies operator inputs per finding: detection and evaluation times, PAIN,
+reachability, exploitability, known active exploitation, fix availability and completed
+obligations. Optional
+`--evidence` attests artifacts the engine cannot derive, such as a disclosure policy.
+
+Every deadline comes from a profile embedded in the dossier. Each tier cites its source and
+ships `verified: false`: the defaults were checked against the primary sources on
+2026-12-09, but your compliance owner must confirm them before an audit relies on them
+([ADR-014](docs/adr/014-deterministic-sla-clocks.md)). `scripts/feed_canary.py` checks the
+live feeds against the production parsers, and runs daily in CI.
 
 ## API
 
@@ -132,7 +162,11 @@ returns 404.
 | `GET` | `/.well-known/agent-card.json` | — | A2A agent card, Ed25519 JWS-signed ([ADR-012](docs/adr/012-ed25519-agent-cards.md)) |
 | `GET` | `/.well-known/jwks.json` | — | Public keys that verify the agent card (current + retired) |
 | `GET` | `/health` | — | Liveness, storage backend |
-| `GET` | `/console/{organization_id}` | Basic (console token) | Operator console |
+| `POST` | `/api/v1/compliance/watchlists/{id}/dossiers` | Tenant HMAC over `timestamp.body` | Compile a dossier from an SBOM → `201 {dossier_sha256, summary, dossier}` |
+| `GET` | `/api/v1/compliance/watchlists?organization_id=` | Tenant HMAC over `GET {path}?{query}` | Latest dossier per watchlist |
+| `GET` | `/api/v1/compliance/watchlists/{id}/dossier?organization_id=&format=json\|md\|zip` | Tenant HMAC over `GET {path}?{query}` | The exact stored bytes (`X-Aegis-Dossier-SHA256`), Markdown, or a deterministic ZIP |
+| `GET` | `/api/v1/compliance/watchlists/{id}/countdowns?organization_id=&since=` | Tenant HMAC over `GET {path}?{query}` | Live clock states, plus state changes since `since` (stateless) |
+| `GET` | `/console/{organization_id}` | Basic (console token) | Operator console (Operations and Compliance tabs) |
 
 Every tenant signs with **its own key** (`whsec_...`), derived from the server's master key
 ([ADR-011](docs/adr/011-per-tenant-webhook-keys.md)), so one tenant's key can never act for
@@ -156,9 +190,10 @@ uv run python scripts/tenant_key.py rotate --org <uuid> --admin-url <superuser d
 |---|---|
 | `401` | Missing or invalid signature, or an unknown tenant (indistinguishable). Checked **before** the body is parsed. |
 | `403` | Body `organization_id` differs from the authenticated tenant |
-| `413` | Body over 64 KB |
-| `422` | Invalid body, or an idempotency key reused with a different body |
-| `429` | Per-tenant intake rate limit |
+| `413` | Body over 64 KB (4 MiB for compliance compiles, `AEGIS_COMPLIANCE_MAX_BODY_BYTES`) |
+| `422` | Invalid body, or an idempotency key reused with a different body; for compliance, an unusable SBOM, future-dated or naive timestamps, or unknown evidence |
+| `429` | Per-tenant intake rate limit (compliance compiles have their own, tighter bucket) |
+| `503` | OSV or CISA KEV unreachable: the compile fails closed and writes nothing (`Retry-After: 300`) |
 
 ## Quality gates
 
@@ -167,29 +202,32 @@ uv run python scripts/tenant_key.py rotate --org <uuid> --admin-url <superuser d
 | `tests/unit` | FSM paths and step ceiling, guardrails, RRF and knapsack, token bucket and pacing, provider adapters (`httpx.MockTransport`: retries, circuit breaker, key in header, tolerant parsing) |
 | `tests/api` | Signature-before-parse, size cap, idempotent replay, tenant-scoped reads, console auth, CSP, XSS escaping, payload budget |
 | `tests/evals` | 25 synthetic cases through the production workflow. The golden scorecard covers state accuracy, injection block rate, schema validity, grounding rate and p95. |
-| `tests/integration` | Real Postgres: RLS isolation and `WITH CHECK`, append-only ledger, revoked Supabase roles, `SKIP LOCKED`, backoff and dead-lettering, stale-lock recovery, HNSW starvation under RLS, KPI parity |
-| `tests/architecture`, `tests/semantic`, `tests/security` | Agent tool and topic caps, YAML DAG and golden KPIs, HMAC and SSRF controls |
+| `tests/compliance` | SBOM parsing and bounds, CVSS v3 scores against the specification, OSV/KEV merge and schema drift, every clock state and framework rule, ledger merges across advisory renames, canonical and reproducible dossiers, escaped exports, feed allowlist, redirects, size caps and ETag/stale behaviour (`respx`), signed API and console tab |
+| `tests/integration` | Real Postgres: RLS isolation and `WITH CHECK`, append-only ledger and dossier log, never-later detection trigger, revoked Supabase roles, `SKIP LOCKED`, backoff and dead-lettering, stale-lock recovery, HNSW starvation under RLS, KPI parity |
+| `tests/architecture`, `tests/semantic`, `tests/security` | Layering, agent tool and topic caps, the compliance read-only boundary (no model, no network outside the feed adapter, no processes), YAML DAG and golden KPIs, HMAC and SSRF controls |
 
 CI runs ruff (lint and format), `mypy --strict`, the full suite, an integration job on a
-pgvector service container, and Gitleaks.
+pgvector service container, and Gitleaks. A scheduled workflow runs the advisory feed canary
+daily and opens an issue if OSV or KEV drift.
 
 ## Project layout
 
 ```text
 src/aegis/
 ├── domain/        models (FSM, value objects), algorithms (RRF, knapsack, token bucket), errors
-├── ports/         typing.Protocol interfaces: LLMProvider, EmbeddingProvider, HybridRetriever, TriageStore
-├── adapters/      postgres_store, gemini_adapter, gemini_ollama, resilience, fake_adapters
-├── agents/        triage_workflow (grounded FSM), manifests (<10 tools/topics)
+│   └── compliance/  sbom, cvss, advisories, profiles, clock, ledger, dossier, countdown, export
+├── ports/         typing.Protocol interfaces: LLMProvider, EmbeddingProvider, HybridRetriever, TriageStore, AdvisoryFeed, ComplianceRepository
+├── adapters/      postgres_store, gemini_adapter, gemini_ollama, resilience, fake_adapters, advisory_feeds, compliance_store
+├── agents/        triage_workflow (grounded FSM), compliance_compiler, manifests (<10 tools/topics)
 ├── semantic/      YAML registry (Kahn DAG check) and RLS-safe SQL compiler
 ├── security/      webhook HMAC, untrusted-data sandbox, SSRF guard
-├── protocols/     rest_api, console (+ templates/static), mcp_server (read-only), a2a_card
+├── protocols/     rest_api, tenant_auth, compliance_api, console, compliance_console (+ templates/static), mcp_server (read-only), a2a_card
 ├── evals/         scorecard formulas and harness
 ├── worker.py      outbox worker loop
 └── bootstrap.py   explicit composition root (no DI framework)
-migrations/        001 schema · 002 RLS hardening and app role · 003 tenant outbox index
+migrations/        001 schema · 002 RLS hardening and app role · 003 tenant outbox index · 004 webhook key versions · 005 compliance SLA ledger
 config/semantic/   metrics.yaml (governed KPIs)
-scripts/           seed_demo · send_triage · tenant_key · a2a_keygen · measure_footprint · bootstrap.sh
+scripts/           seed_demo · send_triage · compile_dossier · feed_canary · tenant_key · a2a_keygen · measure_footprint · bootstrap.sh
 docs/              SYSTEM_DESIGN.md · adr/ · benchmarks/ · plans/
 ```
 
@@ -219,6 +257,10 @@ Quotas, measured headroom and the quantitative triggers for moving to paid tiers
 - Rate limits are per process, so a multi-replica deployment needs a shared store.
 - The eval suite gates how the workflow *handles* model output; it does not score answer
   quality.
+- Compliance SLA defaults ship `verified: false` and must be confirmed by the deploying
+  organization. "Actively exploited" means KEV-listed, or recorded by an operator as
+  `actively_exploited`; KEV under-reports exploitation. Components without a versioned purl
+  cannot be matched, and the gap checklist reports how many there are.
 
 See [SYSTEM_DESIGN.md §10.5](docs/SYSTEM_DESIGN.md#105-known-gaps-tracked-ordered-by-risk)
 for the full list.

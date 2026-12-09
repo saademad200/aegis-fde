@@ -21,7 +21,7 @@ from uuid import UUID
 import httpx
 
 from aegis.config import Settings
-from aegis.protocols.rest_api import canonical_get_payload
+from aegis.protocols.tenant_auth import canonical_get_payload
 from aegis.security.webhook import compute_webhook_signature
 from aegis.security.webhook_keys import derive_webhook_secret
 
