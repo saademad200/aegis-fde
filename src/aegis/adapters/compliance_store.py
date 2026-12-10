@@ -49,6 +49,7 @@ class InMemoryComplianceRepository:
         self._sources: dict[tuple[UUID, str], tuple[WatchlistSource, int]] = {}
         # (tenant, watchlist, dossier sha256, origin)
         self.log: list[tuple[UUID, str, str, str]] = []
+        self._log_times: dict[tuple[UUID, str, str], datetime] = {}
         self._lock = asyncio.Lock()
 
     async def list_tenant_ids(self) -> Sequence[TenantId]:
@@ -98,7 +99,7 @@ class InMemoryComplianceRepository:
                 self._store(key, dossier, findings_total, clocks_overdue)
                 revision = self._sources[key][1] if key in self._sources else 0
                 self._sources[key] = (source, revision + 1)
-            self.log.append((tenant.value, dossier.watchlist_id, dossier.dossier_sha256, "upload"))
+            self._append_log(tenant, dossier, "upload")
 
     async def save_refreshed_dossier(
         self,
@@ -118,8 +119,14 @@ class InMemoryComplianceRepository:
             if current[0].generated_at > dossier.generated_at:
                 return False
             self._store(key, dossier, findings_total, clocks_overdue)
-            self.log.append((tenant.value, dossier.watchlist_id, dossier.dossier_sha256, "refresh"))
+            self._append_log(tenant, dossier, "refresh")
             return True
+
+    def _append_log(self, tenant: TenantId, dossier: StoredDossier, origin: str) -> None:
+        self.log.append((tenant.value, dossier.watchlist_id, dossier.dossier_sha256, origin))
+        self._log_times.setdefault(
+            (tenant.value, dossier.watchlist_id, dossier.dossier_sha256), dossier.generated_at
+        )
 
     def _store(
         self,
@@ -152,6 +159,11 @@ class InMemoryComplianceRepository:
         due.sort(key=lambda c: (c.generated_at, c.watchlist_id))
         return due[:limit]
 
+    async def watchlist_source(
+        self, tenant: TenantId, watchlist_id: str
+    ) -> tuple[WatchlistSource, int] | None:
+        return self._sources.get((tenant.value, watchlist_id))
+
     async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None:
         found = self._dossiers.get((tenant.value, watchlist_id))
         return found[0] if found is not None else None
@@ -160,6 +172,11 @@ class InMemoryComplianceRepository:
         rows = [summary for (org, _), (_, summary) in self._dossiers.items() if org == tenant.value]
         rows.sort(key=lambda s: (s.generated_at, s.watchlist_id), reverse=True)
         return rows[:MAX_WATCHLISTS_LISTED]
+
+    async def logged_hash(
+        self, tenant: TenantId, watchlist_id: str, dossier_sha256: str
+    ) -> datetime | None:
+        return self._log_times.get((tenant.value, watchlist_id, dossier_sha256))
 
 
 _UPSERT_FINDINGS: Final = """
@@ -246,6 +263,20 @@ def _dossier_params(
         "findings": findings_total,
         "overdue": clocks_overdue,
     }
+
+
+def _parse_source(row: DictRow) -> WatchlistSource | None:
+    """Rebuild a stored source, or None (with a log line) if this code no longer reads it."""
+    try:
+        return WatchlistSource.parse(
+            framework=row["framework"],
+            fedramp_class=row["fedramp_class"],
+            sbom_document=row["sbom_document"],
+            evidence_document=row["evidence"],
+        )
+    except (ValidationError, ValueError):
+        log.warning("compliance_source_unreadable", watchlist_id=row["watchlist_id"])
+        return None
 
 
 def _stored_finding(row: DictRow) -> StoredFinding:
@@ -356,16 +387,8 @@ class PostgresComplianceRepository:
             rows = await cur.fetchall()
         candidates: list[RefreshCandidate] = []
         for row in rows:
-            try:
-                source = WatchlistSource.parse(
-                    framework=row["framework"],
-                    fedramp_class=row["fedramp_class"],
-                    sbom_document=row["sbom_document"],
-                    evidence_document=row["evidence"],
-                )
-            except (ValidationError, ValueError):
-                # Written by an older model this code no longer reads: wait for an upload.
-                log.warning("compliance_source_unreadable", watchlist_id=row["watchlist_id"])
+            source = _parse_source(row)
+            if source is None:
                 continue
             candidates.append(
                 RefreshCandidate(
@@ -376,6 +399,22 @@ class PostgresComplianceRepository:
                 )
             )
         return candidates
+
+    async def watchlist_source(
+        self, tenant: TenantId, watchlist_id: str
+    ) -> tuple[WatchlistSource, int] | None:
+        async with tenant_transaction(self._pool, tenant) as conn:
+            cur = await conn.execute(
+                "SELECT watchlist_id, framework, fedramp_class, sbom_document, evidence,"
+                " inputs_revision FROM compliance_watchlists"
+                " WHERE watchlist_id = %s AND sbom_document IS NOT NULL",
+                (watchlist_id,),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        source = _parse_source(row)
+        return (source, row["inputs_revision"]) if source is not None else None
 
     async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None:
         async with tenant_transaction(self._pool, tenant) as conn:
@@ -415,3 +454,15 @@ class PostgresComplianceRepository:
             )
             for row in rows
         ]
+
+    async def logged_hash(
+        self, tenant: TenantId, watchlist_id: str, dossier_sha256: str
+    ) -> datetime | None:
+        async with tenant_transaction(self._pool, tenant) as conn:
+            cur = await conn.execute(
+                "SELECT min(logged_at) AS at FROM compliance_dossier_log"
+                " WHERE watchlist_id = %s AND dossier_sha256 = %s",
+                (watchlist_id, dossier_sha256),
+            )
+            row = await cur.fetchone()
+        return row["at"] if row is not None else None

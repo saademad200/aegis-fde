@@ -17,8 +17,10 @@ COMPLIANCE_MODULES = sorted(
     [
         *(PACKAGE / "domain" / "compliance").glob("*.py"),
         PACKAGE / "agents" / "compliance_compiler.py",
+        PACKAGE / "agents" / "compliance_refresh.py",
         PACKAGE / "adapters" / "advisory_feeds.py",
         PACKAGE / "adapters" / "compliance_store.py",
+        PACKAGE / "security" / "dossier_signing.py",
         PACKAGE / "protocols" / "compliance_api.py",
         PACKAGE / "protocols" / "compliance_console.py",
     ]

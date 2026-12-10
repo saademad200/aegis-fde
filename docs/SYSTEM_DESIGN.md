@@ -20,22 +20,29 @@ Aegis-FDE is a multi-tenant **incident and document triage** service:
 6. Every outcome is written to an append-only ledger, and the KPIs come from declarative YAML
    metrics.
 
-Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013 to ADR-015):
+Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013 to ADR-016):
 
 1. A tenant posts a signed request carrying its SBOM (CycloneDX or SPDX JSON), a framework
    (EU CRA Art. 14, FedRAMP CR26 VDR or FDA postmarket), and optional operator evaluations.
 2. Aegis queries OSV.dev for the SBOM's exact package versions and the CISA KEV catalog for
    exploitation status. These two hosts are its only outbound calls, and both fail closed.
-3. Detection times come from a per-tenant ledger in which they can only move earlier.
+3. Detection times come from a per-tenant ledger in which they can only move earlier. Operator
+   evaluations merge rather than replace: a basis instant only moves earlier, an asserted
+   obligation never clears, a completion is write-once (ADR-016), so a resubmission cannot
+   relax a deadline.
 4. Each finding gets the framework's SLA clocks. The dossier adds a gap checklist and a
    methodology section, is serialized canonically, and is SHA-256-hashed into an append-only
    log.
 5. The signed API, and the console's Compliance tab, serve the exact stored bytes as JSON,
    Markdown or a byte-deterministic ZIP. Live countdowns are recomputed from the stored
-   deadlines without calling a feed.
+   deadlines without calling a feed. With a signing key configured, the dossier carries a
+   detached Ed25519 signature over its exact bytes, so an auditor verifies it offline against
+   the published JWKS (ADR-016); a component that leaves the SBOM keeps its open obligations
+   visible in the dossier's withdrawn section.
 6. The background worker re-checks each watchlist's stored SBOM against fresh feeds every
    6 h by default. A new KEV listing therefore starts its clock without a new upload; the
-   clock still counts from the listing date.
+   clock still counts from the listing date. Where the process is not long-lived (a serverless
+   host), dossiers advance on upload or on a call to the evaluation endpoint instead.
 
 ```mermaid
 flowchart LR
@@ -87,6 +94,7 @@ flowchart LR
 | [013](adr/013-read-only-sbom-advisory-feeds.md) | Compliance inputs are the declared SBOM plus OSV.dev and CISA KEV only: two-host allowlist, no redirects, streaming size caps, fail closed; "actively exploited" means KEV-listed or operator-recorded | Active scanning; fetching tenant SBOM URLs; local OSV mirror | Signed SBOM attestations or VEX become available as inputs |
 | [014](adr/014-deterministic-sla-clocks.md) | SLA tiers are cited data (`verified: false`); one pure UTC state machine; detection only moves earlier (merge, `LEAST()`, trigger); canonical dossier bytes in an append-only hash log | Windows hardcoded in code; business-day calendars; stored delta cursors | A regime needs a window kind the four existing ones cannot express |
 | [015](adr/015-unattended-watchlist-rechecks.md) | Uploads store the parsed SBOM, framework and evidence; the worker re-checks due watchlists against fresh OSV/KEV data, paced per pass and per tenant, failing closed; a re-check lands only on the upload revision it read; clocks carry `revised_at` so pollers see additions | Tenant-scheduled re-uploads; storing raw SBOM bytes; a separate scheduler | More than one replica (run re-checks on one) |
+| [016](adr/016-trustworthy-compliance-evidence.md) | Operator input merges, never relaxes (basis moves earlier, obligations latch, completions write-once); removed findings surface in a `withdrawn` section; dossiers signed on read with a detached Ed25519 JWS under their own key, verifiable offline; one evaluation recorded without re-uploading the SBOM | Reject-on-relax; stored signatures; sign at write time; reuse the A2A key | Signed SBOM/VEX attestations replace operator-entered evaluations |
 
 ---
 
@@ -599,7 +607,8 @@ Trust boundaries, from least to most trusted:
 | Spoofing | Forged agent card from a partner | Ed25519 JWS, verified against the claimed domain's JWKS only; card-supplied key URLs ignored |
 | Spoofing | Forged webhook, or one tenant acting as another | Per-tenant derived HMAC key + timestamp window; body tenant must equal the authenticated tenant |
 | Tampering | Editing the audit trail | Append-only ledger (triggers + grants) |
-| Tampering | Re-dating detection to extend a regulatory deadline, or editing an issued dossier | `LEAST()` upsert + never-later trigger; stored bytes re-hashed on every read; append-only dossier hash log |
+| Tampering | Re-dating detection to extend a regulatory deadline, or editing an issued dossier | `LEAST()` upsert + never-later trigger; evaluations merge, never relax (ADR-016); stored bytes re-hashed on every read; append-only dossier hash log; optional detached Ed25519 dossier signature verifiable offline |
+| Tampering | Dropping a component to erase its open obligation | Removed findings surface in the dossier's `withdrawn` section with their still-open clocks (ADR-016) |
 | Repudiation | "The system decided this without evidence" | Ledger row per run: model, prompt version, grounding score, flags, decision snapshot |
 | Information disclosure | Tenant A reads tenant B's chunks | FORCE RLS + NOBYPASSRLS + startup guard |
 | Denial of service | Webhook floods, LLM quota exhaustion | Buckets, caps, breaker, dead letter |

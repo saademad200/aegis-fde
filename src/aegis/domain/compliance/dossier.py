@@ -41,7 +41,8 @@ from aegis.domain.compliance.profiles import (
 from aegis.domain.compliance.sbom import Sbom, SbomComponent, query_purl
 from aegis.domain.errors import ComplianceInputError
 
-SCHEMA_VERSION: Final = "aegis.compliance.dossier/1"
+SCHEMA_VERSION: Final = "aegis.compliance.dossier/2"
+SchemaVersion = Literal["aegis.compliance.dossier/1", "aegis.compliance.dossier/2"]
 WATCHLIST_ID_PATTERN: Final = r"^[a-z0-9][a-z0-9_.-]{0,63}$"
 DEFAULTS_CHECKED_ON: Final = "2026-12-09"
 
@@ -99,6 +100,25 @@ class Finding(BaseModel):
     clocks: tuple[SlaClock, ...]
 
 
+class WithdrawnFinding(BaseModel):
+    """A finding tracked in the previous dossier but absent from the current SBOM and feeds.
+
+    Removing a component, or an advisory being withdrawn, does not end a regulatory
+    obligation (ADR-016). Rather than let such a finding vanish silently, the dossier records
+    it, with the obligations that were still unmet when it was last seen.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    finding_id: str
+    component_purl: str
+    advisory_id: str
+    advisory_summary: str
+    severity: str
+    last_seen_at: datetime
+    open_obligations: tuple[str, ...]
+
+
 class DossierSummary(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -106,12 +126,14 @@ class DossierSummary(BaseModel):
     kev_findings: int
     by_severity: dict[str, int]
     clocks_by_state: dict[str, int]
+    withdrawn_total: int = 0
+    withdrawn_with_open_obligations: int = 0
 
 
 class ComplianceDossier(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal["aegis.compliance.dossier/1"] = SCHEMA_VERSION
+    schema_version: SchemaVersion = SCHEMA_VERSION
     organization_id: UUID
     watchlist_id: str = Field(pattern=WATCHLIST_ID_PATTERN)
     generated_at: datetime
@@ -119,6 +141,7 @@ class ComplianceDossier(BaseModel):
     sbom: SbomInfo
     sources: SourceSnapshot
     findings: tuple[Finding, ...]
+    withdrawn: tuple[WithdrawnFinding, ...] = ()
     gaps: tuple[GapItem, ...]
     summary: DossierSummary
     methodology: tuple[str, ...]
@@ -275,6 +298,7 @@ def build_dossier(
             )
         )
     findings.sort(key=lambda f: _urgency_key(f))
+    withdrawn = _withdrawn(previous, {f.finding_id for f in findings})
 
     queryable = sum(1 for c in sbom.components if query_purl(c) is not None)
     sbom_info = SbomInfo(
@@ -293,10 +317,37 @@ def build_dossier(
         sbom=sbom_info,
         sources=lookup.sources,
         findings=tuple(findings),
+        withdrawn=withdrawn,
         gaps=_gaps(profile, sbom_info, findings, evidence, now),
-        summary=_summary(findings, now),
-        methodology=_methodology(profile, sbom_info, lookup.sources, now),
+        summary=_summary(findings, withdrawn, now),
+        methodology=_methodology(profile, sbom_info, lookup.sources, withdrawn, now),
     )
+
+
+def _withdrawn(
+    previous: ComplianceDossier | None, current_ids: set[str]
+) -> tuple[WithdrawnFinding, ...]:
+    """Findings in the previous dossier that the current compile no longer produces."""
+    if previous is None:
+        return ()
+    gone = [f for f in previous.findings if f.finding_id not in current_ids]
+    withdrawn = [
+        WithdrawnFinding(
+            finding_id=f.finding_id,
+            component_purl=f.component_purl,
+            advisory_id=f.advisory.advisory_id,
+            advisory_summary=f.advisory.summary,
+            severity=f.advisory.severity.value,
+            last_seen_at=previous.generated_at,
+            open_obligations=tuple(
+                c.tier_id for c in f.clocks if c.deadline_at is not None and c.completed_at is None
+            ),
+        )
+        for f in gone
+    ]
+    # Those with unmet obligations first, then by advisory id for a stable order.
+    withdrawn.sort(key=lambda w: (not w.open_obligations, w.advisory_id, w.component_purl))
+    return tuple(withdrawn)
 
 
 def _clocks_by_key(dossier: ComplianceDossier | None) -> dict[tuple[str, str], SlaClock]:
@@ -334,7 +385,9 @@ def _urgency_key(finding: Finding) -> tuple[str, int, str, str]:
     )
 
 
-def _summary(findings: Sequence[Finding], now: datetime) -> DossierSummary:
+def _summary(
+    findings: Sequence[Finding], withdrawn: Sequence[WithdrawnFinding], now: datetime
+) -> DossierSummary:
     severities = Counter(f.advisory.severity.value for f in findings)
     states = Counter(state_at(clock, now).value for f in findings for clock in f.clocks)
     return DossierSummary(
@@ -342,6 +395,8 @@ def _summary(findings: Sequence[Finding], now: datetime) -> DossierSummary:
         kev_findings=sum(1 for f in findings if f.advisory.kev is not None),
         by_severity={s.value: severities.get(s.value, 0) for s in Severity},
         clocks_by_state={s.value: states.get(s.value, 0) for s in ClockState},
+        withdrawn_total=len(withdrawn),
+        withdrawn_with_open_obligations=sum(1 for w in withdrawn if w.open_obligations),
     )
 
 
@@ -443,7 +498,11 @@ def _timeliness(
 
 
 def _methodology(
-    profile: FrameworkProfile, sbom: SbomInfo, sources: SourceSnapshot, now: datetime
+    profile: FrameworkProfile,
+    sbom: SbomInfo,
+    sources: SourceSnapshot,
+    withdrawn: Sequence[WithdrawnFinding],
+    now: datetime,
 ) -> tuple[str, ...]:
     notes = [
         "Read-only: the only inputs were the submitted SBOM (sha256 "
@@ -465,6 +524,13 @@ def _methodology(
         notes.append(
             "CR26 timeframes run from the provider's evaluation (PAIN, internet reachability, "
             "likely exploitability). Unevaluated findings show only the evaluation clock."
+        )
+    if withdrawn:
+        open_count = sum(1 for w in withdrawn if w.open_obligations)
+        notes.append(
+            f"{len(withdrawn)} finding(s) tracked in the previous dossier are absent from the "
+            f"current SBOM and feeds; {open_count} had unmet obligations when last seen. "
+            "Removing a component does not end an obligation; see the withdrawn section."
         )
     if profile.in_force_from is not None and now.date() < profile.in_force_from:
         notes.append(f"The profile is not in force until {profile.in_force_from.isoformat()}.")

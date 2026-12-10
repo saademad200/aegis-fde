@@ -105,6 +105,72 @@ class FindingEvaluation(BaseModel):
         return [ts for ts in fixed if ts is not None] + list(self.completed.values())
 
 
+def _earliest(a: datetime | None, b: datetime | None) -> datetime | None:
+    """The earlier of two optional instants; a set value is never dropped."""
+    return min((ts for ts in (a, b) if ts is not None), default=None)
+
+
+def _latch_true(a: bool | None, b: bool | None) -> bool | None:
+    """Toward more obligation: once True it stays True; False never overrides True."""
+    if a is True or b is True:
+        return True
+    return b if b is not None else a
+
+
+def merge_evaluations(
+    stored: FindingEvaluation | None, incoming: FindingEvaluation | None
+) -> FindingEvaluation | None:
+    """Combine a stored evaluation with a new submission so no edit can slacken an obligation.
+
+    The guarantee behind "deadlines cannot be extended" (ADR-014, ADR-016): resubmitting an
+    evaluation can only tighten the picture, never loosen it.
+
+    - Clock starts (`detected_at`, `evaluated_at`, `exploitation_known_at`, `fix_available_at`)
+      only move earlier. A later timestamp cannot push a deadline back.
+    - Obligation flags (`actively_exploited`, `uncontrolled_risk`) latch to True once set; a
+      later False is ignored. They only ever add obligations.
+    - Completions are write-once per tier: the first recorded time stands, so a met clock can
+      never be un-met, re-dated, or flipped from met-late to met.
+    - Assessments that genuinely get refined (`pain`, reachability, exploitability) and the
+      free-text note take the latest stated value.
+
+    Correcting a mistaken entry is deliberate and auditable, not a silent resubmission: it
+    happens by issuing a new finding or by an operator with direct, logged database access.
+    """
+    if incoming is None:
+        return stored
+    if stored is None:
+        return incoming
+    completed = dict(stored.completed)
+    for tier_id, when in incoming.completed.items():
+        completed.setdefault(tier_id, when)  # write-once: first recorded time wins
+    return FindingEvaluation(
+        advisory_id=incoming.advisory_id,
+        component_purl=incoming.component_purl,
+        detected_at=_earliest(stored.detected_at, incoming.detected_at),
+        evaluated_at=_earliest(stored.evaluated_at, incoming.evaluated_at),
+        pain=incoming.pain if incoming.pain is not None else stored.pain,
+        likely_exploitable=(
+            incoming.likely_exploitable
+            if incoming.likely_exploitable is not None
+            else stored.likely_exploitable
+        ),
+        internet_reachable=(
+            incoming.internet_reachable
+            if incoming.internet_reachable is not None
+            else stored.internet_reachable
+        ),
+        uncontrolled_risk=_latch_true(stored.uncontrolled_risk, incoming.uncontrolled_risk),
+        actively_exploited=_latch_true(stored.actively_exploited, incoming.actively_exploited),
+        exploitation_known_at=_earliest(
+            stored.exploitation_known_at, incoming.exploitation_known_at
+        ),
+        fix_available_at=_earliest(stored.fix_available_at, incoming.fix_available_at),
+        completed=completed,
+        note=incoming.note if incoming.note is not None else stored.note,
+    )
+
+
 class SlaClock(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

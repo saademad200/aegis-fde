@@ -158,7 +158,20 @@ fresh OSV and KEV data once its dossier is older than `AEGIS_COMPLIANCE_REFRESH_
 (default 6 h; `0` turns re-checks off). A re-check never replaces a newer upload's dossier,
 and each one is hashed into the log with origin `refresh`. Clocks it adds reach the
 countdown API as `previous: null`, even when their basis is earlier than your `since`
-([ADR-015](docs/adr/015-unattended-watchlist-rechecks.md)).
+([ADR-015](docs/adr/015-unattended-watchlist-rechecks.md)). The in-process re-check runs only
+where the server process is long-lived; on a serverless host dossiers advance on upload or on
+a call to the evaluation endpoint, and the console says so rather than implying freshness it
+cannot deliver.
+
+A dossier is trustworthy, not just hashed ([ADR-016](docs/adr/016-trustworthy-compliance-evidence.md)).
+Operator input **merges** — a basis instant only ever moves earlier, an asserted obligation
+never clears, a recorded completion is write-once — so a resubmission cannot quietly extend a
+deadline. A component that leaves the SBOM does not erase its obligations: the finding moves
+to the dossier's **withdrawn** section with its still-open clocks. With
+`AEGIS_DOSSIER_SIGNING_KEY` set, each dossier carries a detached Ed25519 signature over its
+exact bytes; an auditor confirms the key at `/api/v1/compliance/signing-jwks.json` and then
+verifies the bytes offline, independent of this server. `.../dossier/verify` reports the same
+check plus the log timestamp.
 
 ## API
 
@@ -171,8 +184,11 @@ countdown API as `previous: null`, even when their basis is earlier than your `s
 | `GET` | `/.well-known/jwks.json` | — | Public keys that verify the agent card (current + retired) |
 | `GET` | `/health` | — | Liveness, storage backend |
 | `POST` | `/api/v1/compliance/watchlists/{id}/dossiers` | Tenant HMAC over `timestamp.body` | Compile a dossier from an SBOM → `201 {dossier_sha256, summary, dossier}` |
+| `POST` | `/api/v1/compliance/watchlists/{id}/evaluations` | Tenant HMAC over `timestamp.body` | Record one operator evaluation and recompile from the stored SBOM; input merges, it never relaxes an obligation ([ADR-016](docs/adr/016-trustworthy-compliance-evidence.md)) |
 | `GET` | `/api/v1/compliance/watchlists?organization_id=` | Tenant HMAC over `GET {path}?{query}` | Latest dossier per watchlist |
-| `GET` | `/api/v1/compliance/watchlists/{id}/dossier?organization_id=&format=json\|md\|zip` | Tenant HMAC over `GET {path}?{query}` | The exact stored bytes (`X-Aegis-Dossier-SHA256`), Markdown, or a deterministic ZIP |
+| `GET` | `/api/v1/compliance/watchlists/{id}/dossier?organization_id=&format=json\|md\|zip` | Tenant HMAC over `GET {path}?{query}` | The exact stored bytes (`X-Aegis-Dossier-SHA256`), Markdown, or a deterministic ZIP; signed when a key is configured (`signature.json` / `X-Aegis-Dossier-Signature`) |
+| `GET` | `/api/v1/compliance/watchlists/{id}/dossier/verify?organization_id=` | Tenant HMAC over `GET {path}?{query}` | Whether the stored bytes still verify, whether (and when) their hash is in the append-only log, and the signature |
+| `GET` | `/api/v1/compliance/signing-jwks.json` | — | Public key that verifies dossier signatures ([ADR-016](docs/adr/016-trustworthy-compliance-evidence.md)) |
 | `GET` | `/api/v1/compliance/watchlists/{id}/countdowns?organization_id=&since=` | Tenant HMAC over `GET {path}?{query}` | Live clock states, plus changes since `since`: state changes, and clocks added or revised (`previous: null`) |
 | `GET` | `/console/{organization_id}` | Basic (console token) | Operator console (Operations and Compliance tabs) |
 

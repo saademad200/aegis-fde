@@ -162,6 +162,18 @@ class ComplianceRepository(Protocol):
         """Watchlists with a stored source and a dossier older than `generated_before`."""
         ...
 
+    async def watchlist_source(
+        self, tenant: TenantId, watchlist_id: str
+    ) -> tuple[WatchlistSource, int] | None:
+        """One watchlist's stored source and current inputs revision, or None if unknown."""
+        ...
+
     async def latest_dossier(self, tenant: TenantId, watchlist_id: str) -> StoredDossier | None: ...
 
     async def list_watchlists(self, tenant: TenantId) -> Sequence[WatchlistSummary]: ...
+
+    async def logged_hash(
+        self, tenant: TenantId, watchlist_id: str, dossier_sha256: str
+    ) -> datetime | None:
+        """When this dossier hash was first written to the append-only log, else None."""
+        ...

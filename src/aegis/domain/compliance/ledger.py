@@ -3,8 +3,9 @@
 Detection only moves earlier. A recompile, a canonical-id change, or an operator edit can
 pull `first_detected_at` back but never push it forward. A canonical-id change happens when a
 GitHub advisory later gains a CVE alias. Observations therefore carry the finding ids of every
-alias, and inherit the earliest detection and latest evaluation recorded under any of them, so
-a renamed advisory never restarts its clock.
+alias, and inherit the earliest detection and the merged evaluation recorded under any of
+them, so a renamed advisory never restarts its clock. Evaluations merge rather than replace
+(`merge_evaluations`, ADR-016): a resubmission can only tighten an obligation, never relax it.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from aegis.domain.compliance.clock import FindingEvaluation
+from aegis.domain.compliance.clock import FindingEvaluation, merge_evaluations
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,11 +81,11 @@ def plan_upserts(
             detections.append(own.first_detected_at)
         if obs.detected_hint is not None:
             detections.append(obs.detected_hint)
-        evaluation = obs.evaluation
-        if evaluation is None and own is not None:
-            evaluation = own.evaluation
-        if evaluation is None:
-            evaluation = next((row.evaluation for row in related if row.evaluation), None)
+        stored = own.evaluation if own is not None else None
+        if stored is None:
+            stored = next((row.evaluation for row in related if row.evaluation), None)
+        # Merge, never replace: a resubmission can only tighten an obligation (ADR-016).
+        evaluation = merge_evaluations(stored, obs.evaluation)
         planned.append(
             StoredFinding(
                 finding_id=obs.finding_id,

@@ -125,6 +125,23 @@ def render_markdown(dossier: ComplianceDossier, dossier_sha256: str) -> str:
         f"{_cell(tier.source_version)}: {_cell(tier.citation_url)} |"
         for tier in dossier.profile.tiers
     ]
+    if dossier.withdrawn:
+        lines += [
+            "",
+            "## Withdrawn findings (no longer in the SBOM or feeds)",
+            "",
+            "An obligation does not end when a component is removed. These were tracked in the "
+            "previous dossier and are absent now; open obligations are those still unmet when "
+            "last seen.",
+            "",
+            "| Component | Advisory | Severity | Last seen (UTC) | Open obligations |",
+            "|---|---|---|---|---|",
+        ]
+        lines += [
+            f"| {_cell(w.component_purl)} | {_cell(w.advisory_id)} | {_cell(w.severity)} | "
+            f"{_ts(w.last_seen_at)} | {_cell(', '.join(w.open_obligations) or 'none')} |"
+            for w in dossier.withdrawn
+        ]
     lines += ["", "## Advisory citations", ""]
     for finding in dossier.findings:
         adv = finding.advisory
@@ -136,8 +153,12 @@ def render_markdown(dossier: ComplianceDossier, dossier_sha256: str) -> str:
     return "\n".join(lines)
 
 
-def build_evidence_zip(dossier_json: bytes, markdown: bytes) -> bytes:
+def build_evidence_zip(
+    dossier_json: bytes, markdown: bytes, signature_json: bytes | None = None
+) -> bytes:
     files = {"dossier.json": dossier_json, "dossier.md": markdown}
+    if signature_json is not None:
+        files["signature.json"] = signature_json
     sums = "".join(f"{sha256_hex(data)}  {name}\n" for name, data in sorted(files.items()))
     files["SHA256SUMS"] = sums.encode()
     buffer = io.BytesIO()

@@ -72,7 +72,12 @@ shortens the time left to act. It never extends the deadline.
   - each re-check is an OSV query, so cadence trades freshness against the feeds' fair use;
   - about 200 bytes of log per re-check, plus the parsed SBOM per watchlist;
   - a watchlist whose stored source stops parsing waits silently, apart from a log line,
-    until its next upload.
+    until its next upload;
+  - the re-check is an in-process asyncio task, so it runs only where the process is
+    long-lived. On a serverless or scale-to-zero host (ADR-006 lists these as options) there
+    is no background loop and dossiers advance only on upload; the console says so plainly
+    ("Automatic re-checks are off") rather than implying freshness it cannot deliver. An
+    external scheduler calling the evaluation and compile endpoints is the fallback there.
 
 ## Exit Strategy
 Set `AEGIS_COMPLIANCE_REFRESH_INTERVAL_S=0` to return to upload-only dossiers. Nothing else

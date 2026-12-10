@@ -50,7 +50,7 @@ from aegis.ports.interfaces import (
 )
 from aegis.protocols.a2a_card import AgentCard
 from aegis.protocols.mcp_server import ReadOnlyMCPGateway
-from aegis.security.jws import Jwks, build_jwks
+from aegis.security.jws import Ed25519Signer, Jwks, build_jwks
 from aegis.semantic.registry import SemanticModelCatalog, load_semantic_catalog
 
 DEFAULT_SEMANTIC_PATH: Final = Path("config/semantic/metrics.yaml")
@@ -74,6 +74,7 @@ class Container:
     compliance: ComplianceCompiler
     compliance_rate_limiter: TenantTokenBucket
     compliance_refresher: ComplianceRefresher | None  # None: re-checks are off
+    dossier_signer: Ed25519Signer | None  # None: dossiers served unsigned
 
 
 def _provider_bucket(cfg: Settings) -> TenantTokenBucket:
@@ -175,6 +176,7 @@ def assemble(
         compliance_repo=compliance_repo,
         compliance=compiler,
         compliance_refresher=build_compliance_refresher(cfg, compiler, compliance_repo),
+        dossier_signer=cfg.dossier_signer(),
         compliance_rate_limiter=TenantTokenBucket(
             rate_per_second=cfg.compliance_rpm_per_tenant / 60.0,
             burst_capacity=float(cfg.compliance_rpm_per_tenant),

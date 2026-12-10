@@ -115,15 +115,20 @@ later. Three requirements follow:
 ## Tradeoffs
 - **Pros:**
   - audit numbers are reproducible to the second;
-  - every threshold is visible, cited and overridable;
-  - deadlines cannot be extended silently;
+  - every threshold is visible and cited to its source, with the date that source was checked;
+  - a deadline cannot be pushed later by a resubmission: operator input merges, it does not
+    replace, so a basis instant only ever moves earlier (ADR-016);
   - the delta API is stateless, and still reports clocks that inputs, not time, changed.
 - **Cons:**
+  - thresholds are fixed profile data, not per-tenant overridable; changing one is a code
+    change with a golden-test diff, which is the point — an audit threshold should not be a
+    settings toggle;
   - FedRAMP deadlines need operator evaluations, so an unevaluated SBOM shows evaluation
     clocks only, which is accurate;
   - default thresholds still need a human to confirm them before an audit relies on them;
   - a clock that disappears, because its component left the SBOM or its advisory was
-    withdrawn, appears in no delta. It is simply absent from the next dossier's clocks.
+    withdrawn, appears in no delta; the finding itself is now surfaced in the dossier's
+    withdrawn section rather than vanishing silently (ADR-016).
 
 ## Exit Strategy
 New regimes are new profiles: data plus a citation. A new kind of window would add one value

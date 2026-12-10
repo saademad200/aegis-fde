@@ -17,6 +17,8 @@ _DEV_WEBHOOK_MASTER_KEY = "dev-webhook-master-key-change-me"  # noqa: S105 - dev
 _DEV_A2A_SEED = b64url_encode(hashlib.sha256(b"aegis/dev-a2a-signing-key").digest())
 MIN_PRODUCTION_SECRET_LENGTH = 32
 MIN_COMPLIANCE_REFRESH_S: Final = 900
+# Public path that serves the dossier-signing public key (ADR-016), kept out of the A2A JWKS.
+COMPLIANCE_JWKS_PATH: Final = "/api/v1/compliance/signing-jwks.json"
 
 
 class Settings(BaseSettings):
@@ -73,6 +75,10 @@ class Settings(BaseSettings):
     a2a_retired_public_keys: tuple[str, ...] = ()
     a2a_agent_id: str = Field(default="aegis-fde-core", pattern=r"^[a-z][a-z0-9_-]{2,63}$")
     a2a_organization_domain: str = "aegis.local"
+    # Compliance dossiers are signed with their own Ed25519 key (base64url 32-byte seed),
+    # distinct from the A2A card key (ADR-016). Unset: dossiers are served unsigned and the
+    # verify endpoint reports signed=false. Set it to make dossiers independently verifiable.
+    dossier_signing_key: SecretStr = SecretStr("")
     console_token: SecretStr = SecretStr("")
 
     # Runtime.
@@ -103,6 +109,7 @@ class Settings(BaseSettings):
                     "(generate one with scripts/a2a_keygen.py)"
                 )
         self.a2a_signer()  # parse once at the boundary: malformed keys fail at startup
+        self.dossier_signer()  # same: a malformed dossier-signing seed fails at startup
         self.a2a_retired_jwks()
 
         if "gemini" in (self.llm_provider, self.embedding_provider):
@@ -119,6 +126,14 @@ class Settings(BaseSettings):
         return Ed25519Signer.from_b64url_seed(
             self.a2a_signing_key.get_secret_value() or _DEV_A2A_SEED
         )
+
+    def dossier_signer(self) -> Ed25519Signer | None:
+        """The dossier-signing key, or None when unset (dossiers served unsigned)."""
+        seed = self.dossier_signing_key.get_secret_value()
+        return Ed25519Signer.from_b64url_seed(seed) if seed else None
+
+    def compliance_jwks_url(self) -> str:
+        return f"https://{self.a2a_organization_domain}{COMPLIANCE_JWKS_PATH}"
 
     def a2a_retired_jwks(self) -> tuple[Jwk, ...]:
         try:

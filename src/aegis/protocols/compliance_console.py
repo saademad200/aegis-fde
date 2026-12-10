@@ -25,6 +25,7 @@ from aegis.domain.compliance.dossier import WATCHLIST_ID_PATTERN, ComplianceDoss
 from aegis.domain.models import TenantId
 from aegis.protocols.compliance_api import (
     dossier_file_name,
+    dossier_signature,
     export_bytes,
     verified_dossier_or_404,
 )
@@ -194,7 +195,7 @@ def build_compliance_console_router() -> APIRouter:
         watchlist_id: str = Path(pattern=WATCHLIST_ID_PATTERN),
     ) -> Response:
         dossier, stored = await verified_dossier_or_404(ctr, TenantId(org_id), watchlist_id)
-        data, media_type = export_bytes(dossier, stored, fmt)
+        data, media_type = export_bytes(dossier, stored, fmt, dossier_signature(ctr, stored))
         return Response(
             data,
             media_type=media_type,

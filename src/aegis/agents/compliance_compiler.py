@@ -101,6 +101,36 @@ class ComplianceCompiler:
             compiled.dossier, compiled.dossier_json, compiled.dossier_sha256, unmatched
         )
 
+    async def apply_evaluation(
+        self, tenant: TenantId, watchlist_id: str, evaluation: FindingEvaluation
+    ) -> CompiledDossier | None:
+        """Record one operator evaluation and recompile from the stored SBOM.
+
+        Recording "early warning sent" no longer needs the whole SBOM resubmitted (ADR-016).
+        The evaluation merges into the ledger (it can only tighten an obligation) and the
+        dossier is rebuilt from the watchlist's stored source. None if the watchlist is
+        unknown. Like an upload, it fails closed if a feed is unreachable.
+        """
+        found = await self._repository.watchlist_source(tenant, watchlist_id)
+        if found is None:
+            return None
+        source, _revision = found
+        profile = profile_for(source.framework, source.fedramp_class)
+        now = self._clock()
+        evaluations = self._index((evaluation,), profile, now)
+        compiled, used = await self._build(tenant, watchlist_id, profile, source, evaluations, now)
+        await self._repository.save_dossier(
+            tenant,
+            self._stored(watchlist_id, compiled, now),
+            source=source,
+            findings_total=compiled.dossier.summary.findings_total,
+            clocks_overdue=_overdue(compiled.dossier),
+        )
+        unmatched = tuple(f"{aid} @ {purl}" for purl, aid in sorted(set(evaluations) - used))
+        return CompiledDossier(
+            compiled.dossier, compiled.dossier_json, compiled.dossier_sha256, unmatched
+        )
+
     async def refresh(
         self, tenant: TenantId, candidate: RefreshCandidate
     ) -> CompiledDossier | None:

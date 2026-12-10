@@ -283,6 +283,158 @@ def test_console_compliance_tab(client: TestClient) -> None:
     assert client.get(f"/console/{OTHER}/compliance/pump-gateway", auth=auth).status_code == 404
 
 
+# --------------------------------------------------------------------------- signing (ADR-016)
+# A test-only Ed25519 seed (base64url of 32 bytes), distinct from the A2A key.
+SIGN_SEED = "Jlq5f2V8OZ78gfN-suPLPf3kno2QlgWOCMYrN4Or0Js"
+
+
+def _signing_client() -> Iterator[TestClient]:
+    from aegis.protocols.rest_api import create_app
+
+    ctr = _container(dossier_signing_key=SIGN_SEED)
+    with TestClient(create_app(ctr)) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def signing_client() -> Iterator[TestClient]:
+    yield from _signing_client()
+
+
+def test_unsigned_by_default(client: TestClient) -> None:
+    assert _compile(client).status_code == 201
+    # No signing key: the JWKS endpoint 404s and verify reports signed=false but still logged.
+    assert client.get("/api/v1/compliance/signing-jwks.json").status_code == 404
+    verify = _get(client, f"{BASE}/pump-gateway/dossier/verify")
+    assert verify.status_code == 200, verify.text
+    body = verify.json()
+    assert body["signed"] is False and body["signature"] is None
+    assert body["logged"] is True and body["logged_at"] is not None
+    archive = _get(client, f"{BASE}/pump-gateway/dossier", format="zip")
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:
+        assert "signature.json" not in zf.namelist()
+
+
+def test_signed_dossier_verifies_offline_and_against_the_log(signing_client: TestClient) -> None:
+    from aegis.security.dossier_signing import DossierSignature, verify_dossier_signature
+
+    created = _compile(signing_client)
+    assert created.status_code == 201
+    sha = created.json()["dossier_sha256"]
+
+    jwks = signing_client.get("/api/v1/compliance/signing-jwks.json")
+    assert jwks.status_code == 200
+    (published,) = jwks.json()["keys"]
+
+    exported = _get(signing_client, f"{BASE}/pump-gateway/dossier")
+    archive = _get(signing_client, f"{BASE}/pump-gateway/dossier", format="zip")
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as zf:
+        assert zf.read("dossier.json") == exported.content
+        signature = DossierSignature.model_validate_json(zf.read("signature.json"))
+    # The signature verifies against the exact bytes, and its key is the published one.
+    assert verify_dossier_signature(exported.content, signature) is True
+    assert signature.key.kid == published["kid"]
+    assert signature.payload_sha256 == sha
+    # A single flipped byte breaks verification.
+    assert verify_dossier_signature(exported.content + b" ", signature) is False
+
+    verify = _get(signing_client, f"{BASE}/pump-gateway/dossier/verify")
+    vbody = verify.json()
+    assert vbody["signed"] is True
+    assert vbody["logged"] is True
+    assert vbody["signature"]["key"]["kid"] == published["kid"]
+
+
+def test_the_console_and_api_zips_match_when_signed(signing_client: TestClient) -> None:
+    assert _compile(signing_client).status_code == 201
+    api = _get(signing_client, f"{BASE}/pump-gateway/dossier", format="zip")
+    console = signing_client.get(
+        f"/console/{ORG}/compliance/pump-gateway/export/zip", auth=("operator", TOKEN)
+    )
+    assert console.status_code == 200
+    assert console.content == api.content  # same signature file, byte for byte
+
+
+# ----------------------------------------------------------------- evaluation endpoint (ADR-016)
+def _evaluate(client: TestClient, body: dict[str, Any], *, watchlist: str = "pump-gateway") -> Any:
+    raw = json.dumps(body).encode()
+    ts = int(time.time())
+    return client.post(
+        f"{BASE}/{watchlist}/evaluations",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Aegis-Organization": ORG,
+            "X-Aegis-Timestamp": str(ts),
+            "X-Aegis-Signature": compute_webhook_signature(_key(ORG), ts, raw),
+        },
+    )
+
+
+def test_record_one_evaluation_without_resubmitting_the_sbom(client: TestClient) -> None:
+    assert _compile(client).status_code == 201  # no evaluations: the FDA clock needs input
+    before = _get(client, f"{BASE}/pump-gateway/dossier")
+    sha_before = before.headers["X-Aegis-Dossier-SHA256"]
+
+    completed = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    response = _evaluate(
+        client,
+        {
+            "organization_id": ORG,
+            "evaluation": {
+                "advisory_id": "CVE-2021-44228",
+                "component_purl": LOG4J_PURL,
+                "detected_at": (datetime.now(UTC) - timedelta(days=5)).isoformat(),
+                "completed": {"fda_customer_communication": completed},
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["unmatched_evaluations"] == []
+    assert body["dossier_sha256"] != sha_before  # recompiled from the stored SBOM
+
+    # The recorded completion now shows in the stored dossier.
+    after = _get(client, f"{BASE}/pump-gateway/dossier")
+    assert after.headers["X-Aegis-Dossier-SHA256"] == body["dossier_sha256"]
+
+
+def test_evaluation_for_an_unknown_watchlist_is_404(client: TestClient) -> None:
+    response = _evaluate(
+        client,
+        {
+            "organization_id": ORG,
+            "evaluation": {"advisory_id": "CVE-2021-44228", "component_purl": LOG4J_PURL},
+        },
+        watchlist="never-compiled",
+    )
+    assert response.status_code == 404
+
+
+def test_evaluation_rejects_future_timestamps_and_tenant_mismatch(client: TestClient) -> None:
+    assert _compile(client).status_code == 201
+    future = _evaluate(
+        client,
+        {
+            "organization_id": ORG,
+            "evaluation": {
+                "advisory_id": "CVE-2021-44228",
+                "component_purl": LOG4J_PURL,
+                "evaluated_at": "2999-01-01T00:00:00Z",
+            },
+        },
+    )
+    assert future.status_code == 422
+    mismatch = _evaluate(
+        client,
+        {
+            "organization_id": OTHER,
+            "evaluation": {"advisory_id": "CVE-2021-44228", "component_purl": LOG4J_PURL},
+        },
+    )
+    assert mismatch.status_code == 403
+
+
 def test_console_escapes_untrusted_advisory_text(client: TestClient) -> None:
     body = _body(framework="FEDRAMP_CR26_VDR", fedramp_class="b")
     assert _compile(client, body=body, watchlist="cloud-app").status_code == 201

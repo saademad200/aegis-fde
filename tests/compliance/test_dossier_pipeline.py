@@ -311,3 +311,37 @@ async def test_clock_rows_sort_most_urgent_first() -> None:
     order = [r.state for r in rows]
     assert order[0] is ClockState.OVERDUE
     assert order == sorted(order, key=URGENCY_ORDER.index)
+
+
+def _sbom_without_log4j() -> str:
+    full = json.loads(cyclonedx_sbom())
+    full["components"] = [c for c in full["components"] if c.get("bom-ref") != "log4j"]
+    return json.dumps(full)
+
+
+async def test_removing_a_component_records_its_obligations_as_withdrawn_not_silent() -> None:
+    repo = InMemoryComplianceRepository()
+    first = await _compile(repo, framework=Framework.MEDTECH_POSTMARKET)
+    log4j = next(f for f in first.dossier.findings if f.component_purl == LOG4J_PURL)
+    assert log4j.clocks  # KEV + CRITICAL: FDA clocks run from detection
+
+    # The next upload drops log4j. Its obligations must not vanish quietly.
+    second = await _compile(
+        repo, framework=Framework.MEDTECH_POSTMARKET, sbom_json=_sbom_without_log4j()
+    )
+    assert all(f.component_purl != LOG4J_PURL for f in second.dossier.findings)
+    withdrawn = {w.finding_id: w for w in second.dossier.withdrawn}
+    assert log4j.finding_id in withdrawn
+    gone = withdrawn[log4j.finding_id]
+    assert gone.component_purl == LOG4J_PURL
+    assert gone.last_seen_at == first.dossier.generated_at
+    assert set(gone.open_obligations) == {c.tier_id for c in log4j.clocks}
+    assert second.dossier.summary.withdrawn_with_open_obligations == 1
+    assert any("absent from the" in note for note in second.dossier.methodology)
+    assert "Withdrawn findings" in render_markdown(second.dossier, second.dossier_sha256)
+
+    # Re-uploading the same reduced SBOM does not re-report an already-withdrawn finding.
+    third = await _compile(
+        repo, framework=Framework.MEDTECH_POSTMARKET, sbom_json=_sbom_without_log4j()
+    )
+    assert third.dossier.withdrawn == ()

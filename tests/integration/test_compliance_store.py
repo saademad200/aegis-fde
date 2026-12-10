@@ -150,6 +150,28 @@ async def test_latest_dossier_wins_and_every_hash_is_logged(
         assert [r["dossier_sha256"] for r in await cur.fetchall()] == ["b" * 64, SHA]
 
 
+async def test_watchlist_source_and_logged_hash_round_trip(
+    pool: AppPool, orgs: tuple[UUID, UUID]
+) -> None:
+    repo = PostgresComplianceRepository(pool)
+    tenant, other = TenantId(orgs[0]), TenantId(orgs[1])
+    stored = _dossier("w1", NOW)
+    await repo.save_dossier(tenant, stored, source=SOURCE, findings_total=1, clocks_overdue=0)
+
+    found = await repo.watchlist_source(tenant, "w1")
+    assert found is not None
+    source, revision = found
+    assert source.framework is Framework.EU_CRA_ART14 and revision >= 1
+
+    at = await repo.logged_hash(tenant, "w1", SHA)
+    assert at is not None  # the hash is in the append-only log
+    assert await repo.logged_hash(tenant, "w1", "0" * 64) is None  # unknown hash
+    assert await repo.watchlist_source(tenant, "missing") is None  # unknown watchlist
+    # Both are tenant-scoped: another organization sees neither.
+    assert await repo.watchlist_source(other, "w1") is None
+    assert await repo.logged_hash(other, "w1", SHA) is None
+
+
 async def test_full_compile_against_postgres(pool: AppPool, orgs: tuple[UUID, UUID]) -> None:
     repo = PostgresComplianceRepository(pool)
     compiler = ComplianceCompiler(InMemoryAdvisoryFeed(OSV, KEV_LISTED), repo, clock=lambda: NOW)
