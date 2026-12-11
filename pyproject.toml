@@ -35,6 +35,11 @@ dev = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# Serverless demo deployment (see api/index.py). The production topology needs Postgres and a
+# long-lived worker, so this entrypoint runs the in-memory backend only.
+[tool.vercel]
+entrypoint = "api/index.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/aegis"]
 
