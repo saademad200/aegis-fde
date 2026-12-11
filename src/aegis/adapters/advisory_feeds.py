@@ -66,6 +66,10 @@ KEV_MAX_STALE_S: Final = 86_400.0
 
 def require_allowlisted(url: str) -> None:
     """Refuse any URL that is not HTTPS to a public address on one of the two feed hosts."""
+    # resolve_dns stays off here on purpose: these URLs are module-level constants on a
+    # two-host allowlist, never caller-supplied, so a DNS check would add a blocking lookup
+    # to the async path for no gain. The non-constant partner-domain path (jwks_client, where
+    # the host comes from an agent card) passes resolve_dns=True.
     validate_outbound_url(url)
     if (urlparse(url).hostname or "").lower() not in ALLOWED_FEED_HOSTS:
         raise SecurityViolationError("Advisory feed host is not allowlisted")

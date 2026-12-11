@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from aegis.semantic.registry import (
+    EntitySpec,
     MetricRole,
     RatioMetricSpec,
     SemanticModelCatalog,
@@ -54,6 +55,66 @@ def compile_metric_sql(
         return CompiledMetricQuery(metric_name=spec.name, sql=sql, params=params)
 
     return _compile_ratio(catalog, spec)
+
+
+def _lineage_source(entity: EntitySpec, column: str) -> dict[str, str]:
+    return {
+        "entity": entity.name,
+        "table": entity.table,
+        "column": column,
+        "tenant_key": entity.tenant_key,
+    }
+
+
+def explain_metric_lineage(
+    catalog: SemanticModelCatalog,
+    metric_name: str,
+    caller_role: MetricRole,
+) -> dict[str, Any]:
+    """Return a governed metric's lineage: source tables/columns and upstream metric deps.
+
+    Pure function of the semantic catalog — no database, no runtime binding. Role-gated
+    exactly like `compile_metric_sql`, so it never reveals a metric the caller cannot query.
+    """
+    spec = catalog.get_metric(metric_name)
+    if caller_role not in spec.allowed_roles:
+        raise PermissionError(f"Role '{caller_role}' cannot query metric '{metric_name}'")
+
+    if isinstance(spec, SimpleMetricSpec):
+        entity = catalog.get_entity(spec.entity)
+        return {
+            "metric": spec.name,
+            "type": "simple",
+            "description": spec.description,
+            "aggregation": spec.agg,
+            "depends_on": [],
+            "sources": [_lineage_source(entity, spec.expr)],
+            "filters": {
+                "states": list(spec.filter_state_in),
+                "min_confidence": spec.min_confidence,
+            },
+            "allowed_roles": sorted(role.value for role in spec.allowed_roles),
+            "owner": spec.owner,
+        }
+
+    sources: list[dict[str, str]] = []
+    for dep_name in (spec.numerator, spec.denominator):
+        operand = catalog.get_metric(dep_name)
+        if isinstance(operand, SimpleMetricSpec):
+            source = _lineage_source(catalog.get_entity(operand.entity), operand.expr)
+            if source not in sources:
+                sources.append(source)
+    return {
+        "metric": spec.name,
+        "type": "ratio",
+        "description": spec.description,
+        "unit": spec.unit,
+        "bounds": list(spec.bounds),
+        "depends_on": [spec.numerator, spec.denominator],
+        "sources": sources,
+        "allowed_roles": sorted(role.value for role in spec.allowed_roles),
+        "owner": spec.owner,
+    }
 
 
 def _compile_ratio(

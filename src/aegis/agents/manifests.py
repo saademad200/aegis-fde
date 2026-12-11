@@ -1,3 +1,21 @@
+"""Micro-agent decomposition (ADR-008): each agent's bounded tool/topic scope.
+
+Transport mapping — where each agent's capability is actually delivered:
+- METRIC_ANALYST_AGENT  -> the in-process `ReadOnlyMCPGateway` (served over `/api/v1/mcp/*`
+  and importable as a library). Its `tools` are exactly the gateway's handlers: discovery,
+  SQL compilation, and lineage. Metric *execution* is deliberately excluded from this
+  read/compile-only surface; results are read through the authenticated data plane
+  (`TriageStore.run_metric`).
+- DOCUMENT_TRIAGE_AGENT  -> the authenticated REST triage pipeline (`POST /api/v1/triage`
+  -> outbox worker -> `TriageWorkflow`). Its `tools` name the pipeline's internal steps
+  (hybrid retrieval, citation fetch, topic classification, injection screening); they are
+  implemented in `agents/triage_workflow.py`, not dispatched as standalone MCP tools.
+- ACTION_ESCALATION_AGENT -> approval-gated REST mutations and signed A2A v1.0 delegation.
+
+Keeping all three here documents the intended decomposition and is enforced by
+`tests/architecture/test_micro_agent_boundaries.py`.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -25,10 +43,12 @@ METRIC_ANALYST_AGENT = AgentManifest(
     agent_id="metric_analyst_agent",
     purpose="Queries declarative YAML semantic metrics without raw SQL or write access.",
     protocol=ProtocolSurface.MCP_READONLY,
+    # Exactly the tools `ReadOnlyMCPGateway` implements and advertises. Catalog-only, no
+    # DB/retriever binding. `run_governed_metric` is intentionally NOT here: execution is a
+    # data-plane concern, not part of the read/compile-only MCP surface.
     tools=(
         "list_governed_metrics",
         "compile_metric_query",
-        "run_governed_metric",
         "explain_metric_lineage",
     ),
     allowed_topics=("sla_metrics", "grounding_kpis", "latency_telemetry"),

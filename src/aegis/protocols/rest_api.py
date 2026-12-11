@@ -82,6 +82,12 @@ class RunResponse(BaseModel):
     created_at: datetime
 
 
+class McpToolInvocation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
 def create_app(container: Container | None = None, settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -176,6 +182,24 @@ def create_app(container: Container | None = None, settings: Settings | None = N
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {"metric_name": compiled.metric_name, "sql": compiled.sql, "params": compiled.params}
+
+    @app.get("/api/v1/mcp/tools")
+    async def mcp_tools(ctr: ContainerDep) -> dict[str, list[str]]:
+        """Read-only MCP surface: the governed-metric tools the gateway can run (ADR-007)."""
+        return {"tools": ctr.mcp_gateway.list_tools()}
+
+    @app.post("/api/v1/mcp/tools/{tool_name}", responses={403: {}, 404: {}, 422: {}})
+    async def mcp_invoke(
+        tool_name: str, ctr: ContainerDep, invocation: McpToolInvocation | None = None
+    ) -> dict[str, Any]:
+        """Invoke one read-only tool. No mutation, no tenant data — governed metadata only."""
+        arguments = invocation.arguments if invocation is not None else {}
+        try:
+            return ctr.mcp_gateway.invoke_readonly_tool(tool_name, arguments)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post(
         "/api/v1/triage",

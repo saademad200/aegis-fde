@@ -1,0 +1,30 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79",
+  "version": 1,
+  "metadata": {
+    "component": { "type": "application", "name": "pump-gateway" }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "log4j",
+      "name": "log4j-core",
+      "version": "2.14.1",
+      "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "examplelib",
+      "name": "examplelib",
+      "version": "1.0.0",
+      "purl": "pkg:pypi/examplelib@1.0.0"
+    },
+    {
+      "type": "library",
+      "name": "vendored-blob",
+      "version": "0.9"
+    }
+  ]
+}

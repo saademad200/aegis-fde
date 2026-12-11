@@ -234,6 +234,9 @@ class TriageWorkflow:
             decision=decision.model_dump(mode="json") if decision is not None else None,
             confidence=decision.confidence_score if decision is not None else None,
             total_tokens=(llm.input_tokens + llm.output_tokens) if llm is not None else 0,
+            # Genuine wall-clock span (`time.perf_counter` by default) covering retrieval +
+            # LLM + evaluation. The deterministic fake LLM does no I/O, so its runs legitimately
+            # round to 0 ms; a real provider reports real latency through the same path.
             latency_ms=int((self._clock() - started) * 1000),
             injection_flags=tuple(flags),
             citations=decision.cited_chunk_ids if decision is not None else (),
