@@ -21,8 +21,13 @@ dependencies = [
     "cryptography>=44.0.0",
 ]
 
+[project.optional-dependencies]
+# Text-layer PDF ingest. Imported lazily by the ingest path only, never by the web process.
+pdf = ["pypdf>=5.0"]
+
 [dependency-groups]
 dev = [
+    "pypdf>=5.0",
     "pytest>=8.3.3",
     "pytest-asyncio>=0.24.0",
     "mypy>=1.13.0",

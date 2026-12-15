@@ -18,12 +18,16 @@ from pathlib import Path
 from uuid import UUID, uuid5
 
 import httpx
-import psycopg
-from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 
+from aegis.adapters.postgres_admin import (
+    apply_migrations,
+    ensure_database,
+    ensure_login,
+    ensure_tenant,
+    login_url,
+)
 from aegis.adapters.postgres_store import create_pool, tenant_transaction, to_halfvec
 from aegis.bootstrap import build_embedder
 from aegis.config import Settings
@@ -31,7 +35,6 @@ from aegis.domain.algorithms import TenantTokenBucket
 from aegis.domain.models import TenantId
 from aegis.security.webhook_keys import derive_webhook_secret
 
-NAMESPACE = UUID("2b8f6a64-5d0e-4d6c-9d55-0c7b8e1f4a21")
 POLICIES: dict[str, list[str]] = {
     "Enterprise SLA Policy": [
         "Section 4.2: P1 incidents require acknowledgement within 15 minutes and triage "
@@ -55,54 +58,6 @@ POLICIES: dict[str, list[str]] = {
         "ERR-4290: the public API rate limit of 600 requests per minute per token was exceeded.",
     ],
 }
-
-
-def apply_migrations(admin_url: str) -> list[str]:
-    applied: list[str] = []
-    with psycopg.connect(admin_url, autocommit=True) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations ("
-            " version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"
-        )
-        done = {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
-        for path in sorted(Path("migrations").glob("*.sql")):
-            if path.name in done:
-                continue
-            with conn.transaction():
-                conn.execute(path.read_bytes())
-                conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)", (path.name,))
-            applied.append(path.name)
-    return applied
-
-
-def ensure_database(root_url: str, name: str) -> str:
-    with psycopg.connect(root_url, autocommit=True) as conn:
-        exists = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
-        if exists is None:
-            conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
-    return make_conninfo(root_url, dbname=name)
-
-
-def ensure_login(admin_url: str, login: str, password: str) -> None:
-    with psycopg.connect(admin_url, autocommit=True) as conn:
-        exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (login,)).fetchone()
-        verb = "ALTER" if exists else "CREATE"
-        conn.execute(
-            sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
-                sql.Identifier(login), sql.Literal(password)
-            )
-        )
-        conn.execute(sql.SQL("GRANT aegis_app TO {}").format(sql.Identifier(login)))
-
-
-def ensure_org(admin_url: str, slug: str) -> UUID:
-    org = uuid5(NAMESPACE, slug)
-    with psycopg.connect(admin_url, autocommit=True) as conn:
-        conn.execute(
-            "INSERT INTO organizations (id, slug) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
-            (org, slug),
-        )
-    return org
 
 
 async def ingest(app_url: str, org: UUID, settings: Settings) -> int:
@@ -174,14 +129,10 @@ def main() -> None:
     password = args.password or secrets.token_urlsafe(18)
 
     admin_url = ensure_database(args.admin_url, args.database)
-    applied = apply_migrations(admin_url)
+    applied = apply_migrations(admin_url, Path("migrations"))
     ensure_login(admin_url, args.login, password)
-    org = ensure_org(admin_url, args.org_slug)
-    root = conninfo_to_dict(admin_url)
-    app_url = (
-        f"postgresql://{args.login}:{password}@{root.get('host', 'localhost')}:"
-        f"{root.get('port', 5432)}/{args.database}"
-    )
+    org = ensure_tenant(admin_url, args.org_slug)
+    app_url = login_url(admin_url, args.database, args.login, password)
     inserted = asyncio.run(ingest(app_url, org, settings))
 
     print(f"migrations applied: {applied or 'none (up to date)'}")

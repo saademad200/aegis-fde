@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 from aegis.adapters.tenant_keys import InMemoryTenantKeyRegistry
 from aegis.bootstrap import Container, build_container
 from aegis.config import Settings
-from aegis.domain.models import WebhookKeyState
+from aegis.domain.documents import SourceDocument
+from aegis.domain.models import TenantId, WebhookKeyState
 from aegis.protocols.a2a_card import AgentCard, verify_agent_card
 from aegis.protocols.rest_api import AUTH_FAILED, canonical_get_payload, create_app
 from aegis.security.jws import Ed25519Signer, b64url_encode, build_jwks, jwks_from_json
@@ -223,8 +224,19 @@ def test_key_reuse_with_different_body_returns_422(client: TestClient) -> None:
 # --------------------------------------------------------------------------- runs
 
 
+def _ingest_sla_policy(container: Container, org: str) -> None:
+    policy = SourceDocument(
+        external_ref="sla.md",
+        title="Enterprise SLA Policy",
+        pages=("# Enterprise SLA Policy\n\nSection 4.2: P1 incidents require 15-minute triage.",),
+        media_type="text/markdown",
+    )
+    asyncio.run(container.ingestor.ingest(TenantId(UUID(org)), [policy]))
+
+
 def test_worker_once_completes_queued_run(client: TestClient, container: Container) -> None:
     org = str(uuid4())
+    _ingest_sla_policy(container, org)
     run_id = _signed_post(client, org).json()["run_id"]  # type: ignore[attr-defined]
     processed = asyncio.run(run_worker_once(container.store, container.workflow))
     assert processed == 1
@@ -233,6 +245,21 @@ def test_worker_once_completes_queued_run(client: TestClient, container: Contain
     run = response.json()  # type: ignore[attr-defined]
     assert run["state"] == "COMPLETED"
     assert len(run["structured_output"]["cited_chunk_ids"]) == 1
+    [citation] = run["structured_output"]["citations"]
+    assert citation["document_title"] == "Enterprise SLA Policy"
+    assert "15-minute triage" in citation["excerpt"]
+
+
+def test_a_tenant_never_retrieves_another_tenants_documents(
+    client: TestClient, container: Container
+) -> None:
+    owner, other = str(uuid4()), str(uuid4())
+    _ingest_sla_policy(container, owner)
+    run_id = _signed_post(client, other).json()["run_id"]  # type: ignore[attr-defined]
+    asyncio.run(run_worker_once(container.store, container.workflow))
+    run = _signed_get(client, f"/api/v1/runs/{run_id}", other).json()  # type: ignore[attr-defined]
+    assert run["state"] == "ESCALATED"  # nothing of its own to ground on
+    assert run["structured_output"]["citations"] == []
 
 
 def test_get_run_is_tenant_scoped(client: TestClient) -> None:

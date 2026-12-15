@@ -105,25 +105,14 @@ class ScriptedFakeLLM:
 
 
 class InMemoryHybridRetriever:
-    """Deterministic HybridRetriever adapter for local development and unit tests."""
+    """Fixture retriever for unit tests and evals: returns the given chunks to any tenant.
 
-    def __init__(self, chunks: Sequence[RetrievedChunk] | None = None) -> None:
-        self._chunks = (
-            list(chunks)
-            if chunks is not None
-            else [
-                RetrievedChunk(
-                    chunk_id=uuid4(),
-                    document_id=uuid4(),
-                    content=(
-                        "Enterprise SLA Policy Section 4.2: P1 incidents require 15-minute triage."
-                    ),
-                    token_count=18,
-                    page_number=4,
-                    rrf_score=0.032,
-                )
-            ]
-        )
+    It ignores the tenant and the query on purpose, so a test controls exactly what the
+    workflow sees. It is not a tenant store; the runtime uses `InMemoryDocumentIndex`.
+    """
+
+    def __init__(self, chunks: Sequence[RetrievedChunk]) -> None:
+        self._chunks = list(chunks)
 
     async def search_rrf(
         self,

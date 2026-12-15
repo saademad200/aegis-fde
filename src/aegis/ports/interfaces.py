@@ -19,6 +19,7 @@ from aegis.domain.compliance.ledger import (
     WatchlistSummary,
 )
 from aegis.domain.compliance.watchlist import RefreshCandidate, WatchlistSource
+from aegis.domain.documents import DocumentFingerprint, DocumentRecord, EmbeddedChunk
 from aegis.domain.models import (
     ClaimedJob,
     EnqueueResult,
@@ -59,6 +60,24 @@ class HybridRetriever(Protocol):
         query: str,
         top_k: int = 12,
     ) -> Sequence[RetrievedChunk]: ...
+
+
+class DocumentStore(Protocol):
+    """A tenant's documents and their embedded chunks (the write side of retrieval).
+
+    Both methods run inside a tenant-scoped transaction, and neither calls a model: the
+    ingest service embeds before it writes, so no transaction spans a network call.
+    """
+
+    async def stored_fingerprint(
+        self, tenant: TenantId, external_ref: str
+    ) -> DocumentFingerprint | None: ...
+
+    async def replace_document(
+        self, tenant: TenantId, document: DocumentRecord, chunks: Sequence[EmbeddedChunk]
+    ) -> UUID:
+        """Insert or update the document and replace all of its chunks atomically."""
+        ...
 
 
 class TriageStore(Protocol):

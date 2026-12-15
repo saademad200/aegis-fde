@@ -110,10 +110,14 @@ class TenantTokenBucket:
 
 
 def scan_suspicious_markers(text: str, markers: Sequence[str]) -> list[str]:
-    """Single-pass O(L * M) lowercase substring scanner; no regex backtracking (ReDoS-safe)."""
-    lowered = text.lower()
+    """Single-pass O(L * M) lowercase substring scanner; no regex backtracking (ReDoS-safe).
+
+    Runs of whitespace (line breaks, tabs, repeated spaces) collapse to one space first, so a
+    marker split across a wrapped line in a Markdown file is still found.
+    """
+    lowered = " ".join(text.lower().split())
     found: list[str] = []
     for marker in markers:
-        if marker.lower() in lowered:
+        if " ".join(marker.lower().split()) in lowered:
             found.append(marker)
     return found

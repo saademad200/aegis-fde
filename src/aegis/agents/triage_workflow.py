@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from aegis.domain.algorithms import greedy_knapsack_pack, scan_suspicious_markers
 from aegis.domain.errors import ConfigurationError
 from aegis.domain.models import (
+    CitedSource,
     LedgerEvent,
     LedgerEventType,
     LLMResult,
@@ -174,7 +175,8 @@ class TriageWorkflow:
             )
 
         run.transition_to(RunState.EVALUATED)
-        packed_ids = {chunk.chunk_id for chunk in packed}
+        packed_by_id = {chunk.chunk_id: chunk for chunk in packed}
+        packed_ids = set(packed_by_id)
         cited = set(decision.cited_chunk_ids)
         grounding_score = len(cited & packed_ids) / len(cited) if cited else 0.0
         grounded = bool(cited) and cited <= packed_ids
@@ -197,6 +199,11 @@ class TriageWorkflow:
             flags,
             llm=llm,
             decision=decision,
+            cited_sources=tuple(
+                CitedSource.from_chunk(packed_by_id[chunk_id])
+                for chunk_id in dict.fromkeys(decision.cited_chunk_ids)
+                if chunk_id in packed_by_id
+            ),
             event=self._event("evaluated", grounding_score, flags, snapshot, model_id=llm.model_id),
         )
 
@@ -227,6 +234,7 @@ class TriageWorkflow:
         event: LedgerEvent,
         llm: LLMResult | None = None,
         decision: TriageDecision | None = None,
+        cited_sources: tuple[CitedSource, ...] = (),
     ) -> RunOutcome:
         return RunOutcome(
             state=run.state,
@@ -241,4 +249,5 @@ class TriageWorkflow:
             injection_flags=tuple(flags),
             citations=decision.cited_chunk_ids if decision is not None else (),
             ledger_events=(event,),
+            cited_sources=cited_sources,
         )

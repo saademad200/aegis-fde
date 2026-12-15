@@ -1,6 +1,6 @@
 """PostgreSQL adapters: async pool, tenant transactions, hybrid RAG, outbox, idempotency, ledger.
 
-Invariants (ADR-002, ADR-004, CLAUDE.md):
+Invariants (ADR-002, ADR-004, CONTRIBUTING.md):
 * Every tenant-data statement runs inside `tenant_transaction`, whose first statement is
   `SELECT set_config('app.current_org_id', %s, true)`. FORCE ROW LEVEL SECURITY does the rest.
   Documented exceptions, which touch no tenant rows: `list_tenant_ids` (reads the tenant
@@ -32,6 +32,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from aegis.config import Settings
 from aegis.domain.algorithms import reciprocal_rank_fusion
+from aegis.domain.documents import DocumentFingerprint, DocumentRecord, EmbeddedChunk
 from aegis.domain.errors import (
     EmbeddingDimensionError,
     IdempotencyConflictError,
@@ -174,12 +175,13 @@ WITH dense_raw AS MATERIALIZED (
 ), ids AS (
     SELECT id FROM dense UNION SELECT id FROM lexical
 )
-SELECT c.id, c.document_id, c.content, c.token_count, c.page_number,
-       d.rnk AS dense_rank, l.rnk AS lexical_rank
+SELECT c.id, c.document_id, c.content, c.token_count, c.page_number, c.chunk_index,
+       doc.title AS document_title, d.rnk AS dense_rank, l.rnk AS lexical_rank
 FROM ids
-JOIN document_chunks c USING (id)
-LEFT JOIN dense d USING (id)
-LEFT JOIN lexical l USING (id)
+JOIN document_chunks c ON c.id = ids.id
+JOIN documents doc ON doc.id = c.document_id
+LEFT JOIN dense d ON d.id = c.id
+LEFT JOIN lexical l ON l.id = c.id
 """
 
 
@@ -236,6 +238,8 @@ class PostgresHybridRetriever:
                 token_count=by_id[chunk_id]["token_count"],
                 page_number=by_id[chunk_id]["page_number"],
                 rrf_score=score,
+                document_title=by_id[chunk_id]["document_title"],
+                chunk_index=by_id[chunk_id]["chunk_index"],
             )
             for chunk_id, score in reciprocal_rank_fusion(dense, lexical, k=RRF_K, top_n=top_k)
         ]
@@ -247,6 +251,82 @@ def _rank_key(column: str) -> Any:
         return int(rank) if rank is not None else 1 << 30
 
     return key
+
+
+# --------------------------------------------------------------------------- documents
+
+
+class PostgresDocumentStore:
+    """Documents and chunks, written through the NOBYPASSRLS app role in tenant transactions.
+
+    `replace_document` upserts the document row and swaps its chunks in one transaction, so a
+    reader sees the old chunks or the new ones, never a mix. Chunk ids change on replace; runs
+    keep their own copy of what they cited (`CitedSource`), so old answers stay explainable.
+    Needs migration 007 (UPDATE on document metadata, DELETE on chunks for the app role).
+    """
+
+    def __init__(self, pool: AppPool) -> None:
+        self._pool = pool
+
+    async def stored_fingerprint(
+        self, tenant: TenantId, external_ref: str
+    ) -> DocumentFingerprint | None:
+        async with tenant_transaction(self._pool, tenant) as conn:
+            cur = await conn.execute(
+                "SELECT sha256_digest, metadata->>'embedding_model' AS embedding_model"
+                " FROM documents WHERE external_ref = %s",
+                (external_ref,),
+            )
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        return DocumentFingerprint(row["sha256_digest"], row["embedding_model"] or "")
+
+    async def replace_document(
+        self, tenant: TenantId, document: DocumentRecord, chunks: Sequence[EmbeddedChunk]
+    ) -> UUID:
+        vectors = [to_halfvec(item.embedding) for item in chunks]  # parse before opening a tx
+        metadata = {**document.metadata, "embedding_model": document.embedding_model}
+        async with tenant_transaction(self._pool, tenant) as conn:
+            cur = await conn.execute(
+                "INSERT INTO documents (organization_id, external_ref, title, sha256_digest,"
+                " metadata) VALUES (%s, %s, %s, %s, %s)"
+                " ON CONFLICT (organization_id, external_ref) DO UPDATE SET"
+                " title = EXCLUDED.title, sha256_digest = EXCLUDED.sha256_digest,"
+                " metadata = EXCLUDED.metadata"
+                " RETURNING id",
+                (
+                    tenant.value,
+                    document.external_ref,
+                    document.title,
+                    document.sha256,
+                    Jsonb(metadata),
+                ),
+            )
+            row = await cur.fetchone()
+            if row is None:  # pragma: no cover - RETURNING always yields the upserted row
+                raise RuntimeError("document upsert returned no row")
+            document_id: UUID = row["id"]
+            await conn.execute("DELETE FROM document_chunks WHERE document_id = %s", (document_id,))
+            async with conn.cursor() as cursor:
+                await cursor.executemany(
+                    "INSERT INTO document_chunks (organization_id, document_id, chunk_index,"
+                    " page_number, content, token_count, embedding)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    [
+                        (
+                            tenant.value,
+                            document_id,
+                            item.chunk.index,
+                            item.chunk.page_number,
+                            item.chunk.content,
+                            item.chunk.token_count,
+                            vector,
+                        )
+                        for item, vector in zip(chunks, vectors, strict=True)
+                    ],
+                )
+        return document_id
 
 
 # --------------------------------------------------------------------------- tenant keys

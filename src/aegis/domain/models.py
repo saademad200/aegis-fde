@@ -61,6 +61,50 @@ class RetrievedChunk:
     token_count: int
     page_number: int | None
     rrf_score: float
+    document_title: str | None = None
+    chunk_index: int | None = None
+
+
+EXCERPT_CHARS: Final = 280
+
+
+@dataclass(frozen=True, slots=True)
+class CitedSource:
+    """What a run cited, copied into the run record so it outlives a re-ingested document."""
+
+    chunk_id: UUID
+    document_id: UUID
+    document_title: str | None
+    chunk_index: int | None
+    page_number: int | None
+    excerpt: str
+
+    @classmethod
+    def from_chunk(cls, chunk: RetrievedChunk) -> CitedSource:
+        return cls(
+            chunk_id=chunk.chunk_id,
+            document_id=chunk.document_id,
+            document_title=chunk.document_title,
+            chunk_index=chunk.chunk_index,
+            page_number=chunk.page_number,
+            excerpt=excerpt(chunk.content),
+        )
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "chunk_id": str(self.chunk_id),
+            "document_id": str(self.document_id),
+            "document_title": self.document_title,
+            "chunk_index": self.chunk_index,
+            "page_number": self.page_number,
+            "excerpt": self.excerpt,
+        }
+
+
+def excerpt(text: str, limit: int = EXCERPT_CHARS) -> str:
+    """Whitespace-collapsed prefix of `text`, at most `limit` characters, marked when cut."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "\u2026"
 
     def __post_init__(self) -> None:
         if self.token_count <= 0:
@@ -131,11 +175,13 @@ class RunOutcome:
     injection_flags: tuple[str, ...]
     citations: tuple[UUID, ...]
     ledger_events: tuple[LedgerEvent, ...]
+    cited_sources: tuple[CitedSource, ...] = ()
 
     def structured_output(self) -> dict[str, Any]:
         return {
             "decision": dict(self.decision) if self.decision is not None else None,
             "cited_chunk_ids": [str(c) for c in self.citations],
+            "citations": [source.as_json() for source in self.cited_sources],
             "injection_flags": list(self.injection_flags),
         }
 

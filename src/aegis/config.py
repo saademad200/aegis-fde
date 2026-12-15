@@ -32,8 +32,10 @@ class Settings(BaseSettings):
     db_pool_min_size: int = Field(default=1, ge=1, le=5)
     db_pool_max_size: int = Field(default=4, ge=1, le=10)
 
-    # LLM + embeddings (Strategy pattern; ADR-006 free tier).
-    llm_provider: Literal["fake", "ollama", "gemini"] = "fake"
+    # LLM + embeddings (Strategy pattern; ADR-006 free tier). `extractive` is the offline
+    # default: no model, it quotes the best-matching passage. `fake` returns scripted output
+    # for tests. The `fake` embedder hashes words, so offline retrieval matches words only.
+    llm_provider: Literal["fake", "extractive", "ollama", "gemini"] = "extractive"
     embedding_provider: Literal["fake", "ollama", "gemini"] = "fake"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
