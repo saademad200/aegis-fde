@@ -191,18 +191,9 @@ Ollama), not to compute.
 | Ollama `qwen2.5:7b` / `nomic-embed-text` | Local LLM and embeddings (768-d) | Private by construction; 768-d matches `halfvec(768)` | torch / sentence-transformers in-process (**forbidden**: about 1 GB RSS) | Off-box |
 | pytest, pytest-asyncio, mypy --strict, ruff | Quality gates | Function-scoped event loops; strict typing of the whole of `src/` | — | Dev only |
 
-**Development workflow (MCP and skills hygiene, from `CLAUDE.md`).** At most three MCP servers
-are active per phase, which keeps agent context small and auditable:
-
-- Phase 1 (spec, ADRs): `context7`.
-- Phase 2 (schema, RLS): `context7` and read-only `supabase`.
-- Phase 3 (engine): `serena` and `context7`.
-- Phase 4 (evals, review): `serena` and `github`.
-
-The skills come from `obra/superpowers`: brainstorming, writing-plans, test-driven-development,
-systematic-debugging, verification-before-completion and requesting-code-review. Every task
-ends with `ruff check`, `ruff format --check`, `mypy --strict` and `pytest`; CI enforces the
-same gates.
+**Quality gates.** Every change passes `ruff check`, `ruff format --check`, `mypy --strict` and
+`pytest`, and CI enforces the same gates. `CONTRIBUTING.md` lists them with the invariants a
+change must keep.
 
 ---
 

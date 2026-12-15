@@ -15,7 +15,7 @@ dossier with a gap checklist, exportable as JSON, Markdown or a self-verifying Z
 watchlists are re-checked against the feeds every few hours, so a CVE that CISA adds to KEV
 starts its clock without a new upload. Nothing is ever scanned or probed.
 
-[![CI](https://img.shields.io/badge/CI-ruff%20%C2%B7%20mypy%20--strict%20%C2%B7%20pytest-blue)](.github/workflows/ci.yml)
+[![CI](https://github.com/saademad200/aegis-fde/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/saademad200/aegis-fde/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Postgres](https://img.shields.io/badge/PostgreSQL-17%20%2B%20pgvector%200.8-336791)
 
