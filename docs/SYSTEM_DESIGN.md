@@ -1,6 +1,6 @@
 # Aegis-FDE System Design
 
-> Status: living document · Last verified: 2026-12-08 · Code: `src/aegis` · Decisions: `docs/adr/`
+> Status: living document · Last verified: 2026-12-08 (§0 and §2.2: 2026-12-16) · Code: `src/aegis` · Decisions: `docs/adr/`
 >
 > Numbers marked **measured** come from `scripts/measure_footprint.py`
 > (`docs/benchmarks/footprint.json`: local Docker, PostgreSQL 17.8, pgvector 0.8.1, Python 3.12)
@@ -9,18 +9,31 @@
 
 ## 0. What the system does
 
-Aegis-FDE is a multi-tenant **incident and document triage** service:
+Aegis-FDE is a **starter kit for multi-tenant RAG backends**. Postgres row-level security
+keeps each tenant's documents apart, every answer cites the passage it came from, and a
+question the documents can't answer goes to a person. Ticket triage is the worked example:
 
-1. A customer system sends a signed webhook ("What is the triage deadline for this P1?").
-2. Aegis stores it durably and returns `202 {run_id}`.
-3. A background worker retrieves that tenant's policy chunks (hybrid vector + keyword search).
-4. A local or free-tier LLM produces a schema-checked decision with citations.
-5. The run ends `COMPLETED` only if every citation was actually retrieved and the confidence
+1. An operator loads a tenant's documents with `scripts/ingest.py` or the quick start.
+   Markdown is split at headings, each chunk is embedded, and the chunks are written as the
+   app role, so row-level security scopes every write. Unchanged documents are skipped, and
+   changed ones are replaced.
+2. A customer system sends a signed webhook ("What is the triage deadline for this P1?").
+3. Aegis stores it durably and returns `202 {run_id}`.
+4. A background worker retrieves that tenant's policy chunks (hybrid vector + keyword search).
+5. A local or free-tier LLM produces a schema-checked decision with citations. The default
+   is offline: an extractive answerer quotes the best-matching passage, and its score is term
+   coverage, a heuristic rather than a probability.
+6. The run ends `COMPLETED` only if every citation was actually retrieved and the confidence
    clears a governed threshold. Otherwise it ends `ESCALATED` to a human, or `FAILED`.
-6. Every outcome is written to an append-only ledger, and the KPIs come from declarative YAML
-   metrics.
+7. With Postgres, every outcome is written to an append-only ledger. The KPIs come from
+   declarative YAML metrics.
 
-Alongside triage, Aegis compiles **read-only compliance evidence** (ADR-013 to ADR-016):
+`docs/CUSTOMISING.md` covers what a production version usually changes.
+
+### 0.1 Optional compliance evidence module
+
+The kit also includes a read-only compliance module (ADR-013 to ADR-016; usage in
+`docs/compliance.md`). The triage path does not depend on it:
 
 1. A tenant posts a signed request carrying its SBOM (CycloneDX or SPDX JSON), a framework
    (EU CRA Art. 14, FedRAMP CR26 VDR or FDA postmarket), and optional operator evaluations.
@@ -49,6 +62,7 @@ flowchart LR
     subgraph Customer
       SYS[Ticketing / ops system]
     end
+    OPS[Operator<br/>scripts/ingest.py]
     subgraph Aegis["Aegis process (FastAPI + asyncio worker, 1 container)"]
       API[REST intake<br/>tenant HMAC → parse → rate limit]
       WK[Outbox worker<br/>claim → FSM → complete]
@@ -62,6 +76,7 @@ flowchart LR
       T3[(audit_eval_ledger<br/>append-only)]
     end
     LLM[Ollama local / Gemini free tier<br/>synthetic data only]
+    OPS -- app role, tenant tx --> T2
     SYS -- signed POST --> API
     API -- one tenant tx --> T1
     WK -- SKIP LOCKED claim --> T1
