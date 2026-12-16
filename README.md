@@ -52,10 +52,11 @@ its eight checks prints as it runs. This is the third step:
     ok    nothing in the documents answers it, so the run escalates to a person
 ```
 
-From a fresh clone with an empty uv cache, the three commands took 55.4 s. `uv run` was
-53.1 s of that, including downloading CPython 3.14.3 and every dependency. Installing uv
-isn't counted, and download speed changes the total. (Measured on
-15 December 2026 with uv 0.11.3, on a laptop with an Intel i7-13620H running Ubuntu 22.04.)
+From a fresh clone with an empty uv cache, the three commands took 49.4 s. `uv run` was
+46.5 s of that, including downloading CPython 3.14.3 and every dependency. Installing uv
+isn't counted, and download speed changes the total: a run on 15 December took 55.4 s.
+(Measured on 16 December 2026 at commit 0a584c6 with uv 0.11.3, on a laptop with an Intel
+i7-13620H running Ubuntu 22.04.)
 On a warm cache, the quick start reports its eight checks done in under a second.
 
 ![The operator console's Operations tab: four metric tiles, a table of recent runs with each question, its cited answer or the reason it went to a person, a term-coverage bar against the 0.85 threshold, and the eval harness tiles](docs/images/console-operations.png)
