@@ -721,7 +721,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.chdir(REPO)
     quiet_logs()
     with suppress(AttributeError):
-        sys.stdout.reconfigure(errors="replace")  # type: ignore[union-attr]
+        # line_buffering: --serve output reaches a pipe or log file while the server runs
+        sys.stdout.reconfigure(errors="replace", line_buffering=True)  # type: ignore[union-attr]
     try:
         return asyncio.run(run(options))
     except SetupError as exc:
