@@ -5,6 +5,7 @@
   <li class="seg next"><span class="value">{{ next_deadline }}</span><span class="label">Next deadline</span></li>
 </ul>
 {% if rows %}
+<div class="scroll" tabindex="0" role="region" aria-label="SLA clocks table">
 <table class="num">
   <thead><tr><th>State</th><th>Remaining</th><th>Deadline (UTC)</th><th>Obligation</th><th>Advisory</th><th>Severity</th><th>KEV</th><th>Component</th></tr></thead>
   <tbody>
@@ -22,6 +23,7 @@
   {% endfor %}
   </tbody>
 </table>
+</div>
 <p class="small muted">Showing {{ rows | length }} of {{ rows_matching }} matching clocks ({{ rows_total }} total){% if rows_matching > max_rows %}; narrow the filter to see the rest{% endif %}. As of {{ as_of }}.</p>
 {% elif rows_total %}
 <p class="muted">No clocks match this filter ({{ rows_total }} total).</p>

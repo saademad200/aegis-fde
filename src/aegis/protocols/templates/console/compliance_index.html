@@ -1,9 +1,11 @@
 {% extends "console/base.html" %}
 {% block title %}Compliance · Aegis Console{% endblock %}
 {% block content %}
+<h1 class="sr-only">Compliance</h1>
 <section aria-labelledby="wl-h">
   <h2 id="wl-h">Compliance watchlists</h2>
   {% if watchlists %}
+  <div class="scroll" tabindex="0" role="region" aria-label="Watchlists table">
   <table class="num">
     <thead><tr><th>Watchlist</th><th>Framework</th><th class="r">Findings</th><th class="r">Overdue</th><th>Generated (UTC)</th><th>Dossier SHA-256</th></tr></thead>
     <tbody>
@@ -19,6 +21,7 @@
     {% endfor %}
     </tbody>
   </table>
+  </div>
   <p class="muted small">Overdue counts are as of each dossier's generation; open a watchlist for live countdowns.</p>
   {% else %}
   <p class="muted">No dossiers yet. Compile one with <code>POST /api/v1/compliance/watchlists/{id}/dossiers</code>.</p>

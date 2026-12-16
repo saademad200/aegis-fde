@@ -224,3 +224,21 @@ async def test_memory_store_keeps_the_question_on_the_run_view(tmp_path: Path) -
     )
     newest = (await store.list_recent_runs(tenant))[0]
     assert newest.question == "Q?"
+
+
+def test_console_escapes_the_question(tmp_path: Path) -> None:
+    """The question is the most direct attacker input: whoever calls the API types it."""
+    view = RunView(
+        run_id=uuid4(),
+        state=RunState.ESCALATED,
+        confidence_score=None,
+        latency_ms=0,
+        total_tokens=0,
+        structured_output={"decision": None, "injection_flags": []},
+        created_at=datetime.now(UTC),
+        question="<script>alert(1)</script>",
+    )
+    with _seeded_client(tmp_path, [view]) as client:
+        html = client.get(f"/console/{ORG}/partials/runs", auth=AUTH).text
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html

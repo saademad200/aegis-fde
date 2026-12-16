@@ -2,12 +2,13 @@
 {% block title %}{{ watchlist_id }} · Compliance · Aegis Console{% endblock %}
 {% block content %}
 <section aria-labelledby="dz-h">
-  <h2 id="dz-h">{{ watchlist_id }} · {{ dossier.profile.title }}</h2>
-  <p class="small muted">
-    Dossier generated {{ dossier.generated_at.strftime("%Y-%m-%d %H:%M UTC") }} ·
-    SBOM {{ dossier.sbom.format }} {{ dossier.sbom.spec_version }} ({{ dossier.sbom.components_queryable }}/{{ dossier.sbom.components_total }} components matchable) ·
-    KEV {{ dossier.sources.kev_catalog_version }}{% if dossier.sources.kev_stale %} <span class="pill t-warn">stale cache</span>{% endif %}
-  </p>
+  <h1 id="dz-h">{{ watchlist_id }}</h1>
+  <p class="lede">{{ dossier.profile.title }}</p>
+  <dl class="meta">
+    <dt>Dossier generated</dt><dd>{{ dossier.generated_at.strftime("%Y-%m-%d %H:%M UTC") }}</dd>
+    <dt>SBOM</dt><dd>{{ dossier.sbom.format }} {{ dossier.sbom.spec_version }}, {{ dossier.sbom.components_queryable }} of {{ dossier.sbom.components_total }} components matchable</dd>
+    <dt>KEV catalog</dt><dd>{{ dossier.sources.kev_catalog_version }}{% if dossier.sources.kev_stale %} <span class="pill t-warn">stale cache</span>{% endif %}</dd>
+  </dl>
   <p class="small muted">{{ recheck_note }}</p>
   <p class="exports">
     <a class="btn" href="/console/{{ org_id }}/compliance/{{ watchlist_id }}/export/zip" download>Evidence ZIP</a>
@@ -33,6 +34,7 @@
 
 <section aria-labelledby="gap-h">
   <h2 id="gap-h">Evidence checklist</h2>
+  <div class="scroll" tabindex="0" role="region" aria-label="Evidence checklist table">
   <table>
     <thead><tr><th>Status</th><th>Artifact</th><th>Requirement</th><th>Source</th><th>Detail</th></tr></thead>
     <tbody>
@@ -47,6 +49,7 @@
     {% endfor %}
     </tbody>
   </table>
+  </div>
 </section>
 
 <section aria-labelledby="meth-h">
