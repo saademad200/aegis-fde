@@ -204,9 +204,10 @@ token bucket in each process's memory. In memory mode everything lives in one pr
 is lost on restart.
 
 `scripts/measure_footprint.py` measured 5,000 synthetic chunks for
-`docs/benchmarks/footprint.json` (committed on 8 December 2026): 6,555 bytes per stored
-chunk, about 51,000 chunks inside a 400 MB database budget after reserving 20% for runs,
-the outbox, the ledger and bloat, and a hybrid query p95 of 17.7 ms. The HNSW index was the largest single index.
+`docs/benchmarks/footprint.json` (16 December 2026): 6,559 bytes per stored chunk, about
+51,000 chunks inside a 400 MB database budget after reserving 20% for runs, the outbox, the
+ledger and bloat, and a hybrid query p95 of 6.75 to 8.66 ms over three runs. A run on
+8 December on the same laptop measured 17.7 ms. The HNSW index was the largest single index.
 
 **Where to change it.**
 

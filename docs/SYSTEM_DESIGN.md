@@ -126,14 +126,14 @@ leaves headroom for spikes and bloat:
 
 | Quantity | Measured | Budget | Headroom |
 |---|---|---|---|
-| API process RSS after startup (fresh interpreter, routes loaded, lifespan run) | **75 MB** | 250 MB | 175 MB (70%) |
-| On-disk bytes per chunk (heap + TOAST + HNSW + GIN + btree), 120-word chunks | **6,555 B** | — | — |
+| API process RSS after startup (fresh interpreter, routes loaded, lifespan run) | **77.7 MB** | 250 MB | 172 MB (69%) |
+| On-disk bytes per chunk (heap + TOAST + HNSW + GIN + btree), 120-word chunks | **6,559 B** | — | — |
 | ↳ HNSW `halfvec(768)` index, m=16 / ef_construction=64 | 2,050 B/chunk | — | — |
 | ↳ heap + TOAST (content + 1.5 KB halfvec) | 3,408 B/chunk | — | — |
 | ↳ GIN `tsvector` | 988 B/chunk | — | — |
 | Projected 50k chunks | **313 MB** | 400 MB | 87 MB |
 | Chunks that fit the 400 MB budget with a 20% reserve for runs, ledger and bloat | **≈ 51,000** | — | — |
-| Hybrid query (embed + HNSW + FTS + RRF), 5k chunks, as the NOBYPASSRLS role | **p50 14.1 ms · p95 17.7 ms** (an earlier run on the same laptop: p95 31 ms) | p95 under 300 ms | about 10–17× |
+| Hybrid query (embed + HNSW + FTS + RRF), 5k chunks, as the NOBYPASSRLS role | **p50 5.7 ms · p95 6.8 ms** (three runs on 16 December 2026: p95 6.75, 7.37 and 8.66 ms; earlier runs on the same laptop: p95 17.7 ms and 31 ms) | p95 under 300 ms | about 10–44× |
 | Outbox claim, 40k pending jobs across 20 tenants (with migration 003) | **0.15 ms, 13 buffers** | under 5 ms | — |
 
 `halfvec` is decisive here. Rebuilding the measured breakdown with float32 `vector(1536)`
@@ -176,7 +176,7 @@ Ollama), not to compute.
 | Package | Role | Why this one | Rejected alternative (why) | Cost to runtime |
 |---|---|---|---|---|
 | Python 3.11+ / `uv` | Language, environment, lockfile | Ecosystem for AI work. `uv` gives reproducible, fast installs. | Poetry (slower, separate resolver) | — |
-| FastAPI + Starlette | HTTP, lifespan, dependency injection via `Annotated` | Async-native, OpenAPI for free, lifespan owns resources | Django (heavier ORM-centric stack), Flask (sync) | Part of the 75 MB |
+| FastAPI + Starlette | HTTP, lifespan, dependency injection via `Annotated` | Async-native, OpenAPI for free, lifespan owns resources | Django (heavier ORM-centric stack), Flask (sync) | Part of the 77.7 MB |
 | uvicorn[standard] | ASGI server | uvloop + httptools; single worker fits 512 MB | gunicorn multi-worker (multiplies RAM) | — |
 | Pydantic v2 + pydantic-settings | Parse every boundary (`extra="forbid"`), typed `SecretStr` settings | Rust core, strict mode, one parse at the edge | marshmallow, attrs + cattrs | — |
 | psycopg 3 + psycopg_pool | Async Postgres, pooling, `COPY` | Native async, server-side binding, `prepare_threshold=None` for poolers | asyncpg (fast, but its own type system and pool; psycopg has first-party pgvector support and sync/async parity used by tests and scripts), SQLAlchemy (removed: an ORM adds nothing to hand-written RLS SQL) | 4 connections maximum |
@@ -357,8 +357,8 @@ L = text length, M = markers, V/E = metric DAG.
 | Tenant key lookup (cache, then primary key) | O(1) hit; O(log N) miss | O(cache) ≤ 10,000 entries | under 1 ms hit | Misses cached as well |
 | Webhook verify (key derivation + HMAC-SHA256 + `compare_digest`) | O(k · body), k ≤ 2 accepted versions, ≤ 64 KB | O(1) | under 1 ms | Body cap enforced (413) |
 | Intake transaction (3 inserts, 3 index updates) | O(log N) | O(1) | under 20 ms | — |
-| Dense probe (HNSW, ef_search=100, iterative) | ~O(ef · log N) | O(ef) | — | part of 18 ms p95 |
-| Lexical probe (GIN) | O(Σ postings) | O(n) | — | part of 18 ms p95 |
+| Dense probe (HNSW, ef_search=100, iterative) | ~O(ef · log N) | O(ef) | — | part of the hybrid p95 (§2.2) |
+| Lexical probe (GIN) | O(Σ postings) | O(n) | — | part of the hybrid p95 (§2.2) |
 | RRF fusion | O(n log n) | O(n) | — | microseconds |
 | Context packing | O(n log n) | O(n) | 4,000 tokens | enforced |
 | Injection scan (query + each chunk) | O(L·M) | O(1) | — | — |
@@ -371,7 +371,7 @@ L = text length, M = markers, V/E = metric DAG.
 | KPI query (covering index) | O(runs per tenant) | O(1) | under 50 ms at 100k runs | — |
 | Eval suite (25 cases, fake LLM) | O(cases) | O(cases) | p95 under 250 ms per case | 0.09 ms p95 |
 | Console payload | — | — | under 50 KB gzipped | test-enforced |
-| Process memory | — | — | under 250 MB RSS | 75 MB |
+| Process memory | — | — | under 250 MB RSS | 77.7 MB |
 | Database | — | ~6.6 KB/chunk | under 400 MB | ≈ 51k chunks |
 
 ---
