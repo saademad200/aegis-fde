@@ -519,6 +519,13 @@ def _prepare_postgres(options: Options, tenants: Sequence[Tenant]) -> tuple[str,
     return admin, login_url(admin, options.database, APP_LOGIN, password)
 
 
+def earlier_runs(admin_url: str) -> int:
+    """Runs already stored in the quick-start database, left there by earlier runs."""
+    with psycopg.connect(admin_url) as conn:
+        row = conn.execute("SELECT count(*) FROM workflow_runs").fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 def _redact(url: str) -> str:
     parts = urllib.parse.urlsplit(url)
     if parts.password is None:
@@ -554,8 +561,10 @@ async def run(options: Options, report: Report | None = None) -> int:
         _check_ollama(os.environ.get("AEGIS_OLLAMA_BASE_URL", "http://localhost:11434"))
     admin_url: str | None = None
     app_url: str | None = None
+    stored_runs = 0
     if options.postgres:
         admin_url, app_url = _prepare_postgres(options, tenants)
+        stored_runs = earlier_runs(admin_url)
     console_token = secrets.token_urlsafe(12)
     settings = _settings(options, app_url, console_token)
     recorders: list[RecordingLLM] = []
@@ -566,6 +575,12 @@ async def run(options: Options, report: Report | None = None) -> int:
 
     report.line("Aegis quick start")
     report.line(describe_mode(options))
+    if stored_runs:
+        report.line(
+            f'Database "{options.database}" already holds {stored_runs} '
+            f"run{'s' if stored_runs != 1 else ''} from earlier quick starts, so the counts below "
+            "include them. Pass --database with a new name to start clean."
+        )
     report.line()
     async with open_runtime(
         settings, REPO / "config/semantic/metrics.yaml", wrap_llm=record

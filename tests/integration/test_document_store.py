@@ -7,12 +7,14 @@ import os
 import secrets
 import sys
 from pathlib import Path
+from types import ModuleType
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from pg_support import PgDatabase
 from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from aegis.adapters.extractive_answerer import ExtractiveAnswerer
 from aegis.adapters.fake_adapters import HashingFakeEmbedder
@@ -128,29 +130,67 @@ async def test_a_run_keeps_its_citation_after_the_document_is_replaced(
     assert row is not None and row["n"] == 0  # the cited chunk itself is gone
 
 
-async def test_quickstart_against_postgres_passes_every_check(database: PgDatabase) -> None:
+def _load_quickstart() -> ModuleType:
     spec = importlib.util.spec_from_file_location("quickstart", REPO / "scripts/quickstart.py")
     assert spec is not None and spec.loader is not None
     quickstart = importlib.util.module_from_spec(spec)
     sys.modules["quickstart"] = quickstart
     spec.loader.exec_module(quickstart)
+    return quickstart
 
+
+async def _run_quickstart(quickstart: ModuleType, root: str, name: str) -> tuple[int, str]:
+    lines: list[str] = []
+    code = await quickstart.run(
+        quickstart.Options(postgres=True, admin_url=root, database=name),
+        quickstart.Report(write=lines.append),
+    )
+    return code, " ".join("\n".join(lines).split())  # the report wraps long lines
+
+
+async def test_quickstart_against_postgres_passes_every_check(database: PgDatabase) -> None:
+    quickstart = _load_quickstart()
     root = os.environ["AEGIS_TEST_ADMIN_DATABASE_URL"]
     name = f"aegis_quickstart_{secrets.token_hex(4)}"
-    lines: list[str] = []
     try:
-        code = await quickstart.run(
-            quickstart.Options(postgres=True, admin_url=root, database=name),
-            quickstart.Report(write=lines.append),
-        )
+        code, output = await _run_quickstart(quickstart, root, name)
     finally:
-        with psycopg.connect(root, autocommit=True) as conn:
-            conn.execute(
-                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
-            )
-    output = " ".join("\n".join(lines).split())  # the report wraps long lines
+        _drop_database(root, name)
     assert code == 0, output
     assert "0 chunks (fails closed)" in output
     assert "rejected by row-level security" in output
     assert "permission denied" in output
+    assert "from earlier quick starts" not in output  # a new database has no earlier runs
     _ = database  # the session database proves the server is reachable before this runs
+
+
+async def test_quickstart_says_when_the_database_holds_earlier_runs(
+    database: PgDatabase,
+) -> None:
+    quickstart = _load_quickstart()
+    root = os.environ["AEGIS_TEST_ADMIN_DATABASE_URL"]
+    name = f"aegis_quickstart_{secrets.token_hex(4)}"
+    try:
+        first_code, first = await _run_quickstart(quickstart, root, name)
+        with psycopg.connect(make_conninfo(root, dbname=name)) as conn:
+            row = conn.execute("SELECT count(*) FROM workflow_runs").fetchone()
+        assert row is not None
+        stored = int(row[0])
+        second_code, second = await _run_quickstart(quickstart, root, name)
+    finally:
+        _drop_database(root, name)
+    assert first_code == 0 and second_code == 0, second
+    assert stored > 0
+    assert "from earlier quick starts" not in first
+    assert (
+        f'Database "{name}" already holds {stored} runs from earlier quick starts, '
+        "so the counts below include them. Pass --database with a new name to start clean."
+    ) in second
+    _ = database
+
+
+def _drop_database(root: str, name: str) -> None:
+    with psycopg.connect(root, autocommit=True) as conn:
+        conn.execute(
+            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
+        )
