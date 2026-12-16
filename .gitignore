@@ -8,6 +8,9 @@ __pycache__/
 .env.*
 !.env.example
 .mcp.json
+# Local assistant instructions; never part of the public repo
+CLAUDE.md
+CLAUDE_START_PROMPT.md
 dist/
 build/
 *.egg-info/

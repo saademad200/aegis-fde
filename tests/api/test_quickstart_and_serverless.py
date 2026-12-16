@@ -38,6 +38,9 @@ async def test_quickstart_in_memory_passes_every_check() -> None:
     assert "15 minutes" in output and "1 hour" in output
     assert "No model wrote this answer; it quotes the best-matching passage" in output
     assert "word matching, not meaning" in output
+    # Offline, the score is term coverage; the output must not present it as confidence.
+    assert "term coverage 1.00 (a heuristic, not a probability)" in output
+    assert "confidence 1.00" not in output
     assert "a paraphrased attack passes it" in output
     assert "404 Not Found" in output and "401 Unauthorized" in output
 

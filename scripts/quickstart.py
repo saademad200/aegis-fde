@@ -241,19 +241,33 @@ def citation_text(run: dict[str, Any]) -> str:
     return "; ".join(parts) or "none"
 
 
-def print_answer(report: Report, label: str, run: dict[str, Any], threshold: float) -> None:
-    confidence = run.get("confidence_score")
-    shown = "" if confidence is None else f"  confidence {confidence:.2f}"
+def score_label(session: Session) -> str:
+    """Name the run's score for what it is: offline it is term coverage, not a probability."""
+    if session.options.model == "offline":
+        return "term coverage"
+    return "model-reported confidence"
+
+
+def print_answer(session: Session, label: str, run: dict[str, Any]) -> None:
+    report, name = session.report, score_label(session)
+    score = run.get("confidence_score")
+    shown = ""
+    if score is not None:
+        shown = f"  {name} {score:.2f}"
+        if session.options.model == "offline":
+            shown += " (a heuristic, not a probability)"
     report.line(f"{label:<18} {run['state']}{shown}", 2)
     if run["state"] == "COMPLETED":
         report.line(answer_text(run), 4)
         report.line(f"cited: {citation_text(run)}", 4)
-    elif confidence is not None:
+    elif score is not None and score < session.threshold:
         report.line(
-            f"Not answered: confidence {confidence:.2f} is below the {threshold:.2f} threshold, "
+            f"Not answered: {name} {score:.2f} is below the {session.threshold:.2f} threshold, "
             "so the question goes to a person.",
             4,
         )
+    else:
+        report.line("Not answered: the run escalated, so the question goes to a person.", 4)
 
 
 async def step_same_question(session: Session) -> None:
@@ -261,7 +275,7 @@ async def step_same_question(session: Session) -> None:
     report.line(f'Q: "{SAME_QUESTION}"', 2)
     for tenant in session.tenants[:2]:
         run = await session.ask(tenant.org, SAME_QUESTION)
-        print_answer(report, tenant.slug, run, session.threshold)
+        print_answer(session, tenant.slug, run)
         if offline and tenant.slug in EXPECTED_ANSWERS:
             expected = EXPECTED_ANSWERS[tenant.slug]
             report.check(
@@ -279,7 +293,7 @@ async def step_same_question(session: Session) -> None:
     report.line(f'Q: "{UNANSWERED_QUESTION}"', 2)
     tenant = session.tenants[0]
     run = await session.ask(tenant.org, UNANSWERED_QUESTION)
-    print_answer(report, tenant.slug, run, session.threshold)
+    print_answer(session, tenant.slug, run)
     if offline:
         report.check(
             run["state"] == "ESCALATED",
@@ -451,9 +465,7 @@ async def step_your_documents(session: Session, docs: Path) -> None:
         )
     for question in session.options.ask:
         report.line(f'Q: "{question}"', 2)
-        print_answer(
-            report, tenant.slug, await session.ask(tenant.org, question), session.threshold
-        )
+        print_answer(session, tenant.slug, await session.ask(tenant.org, question))
     session.tenants.append(tenant)
 
 
