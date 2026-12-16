@@ -1,7 +1,7 @@
 [project]
 name = "aegis-fde"
 version = "0.2.0"
-description = "Production-grade Forward-Deployed Agentic Ops, Hybrid RAG, Protocol Governance & YAML Semantic Layer Engine"
+description = "A starter kit for multi-tenant RAG backends on Postgres: row-level security, hybrid search, cited answers or escalation to a person"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
