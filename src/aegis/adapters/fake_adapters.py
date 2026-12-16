@@ -191,7 +191,16 @@ class InMemoryTriageStore:
             request_hash, 202, body, now + timedelta(hours=24)
         )
         self._runs[run_id] = _Run(
-            view=RunView(run_id, RunState.RECEIVED, None, None, 0, None, now),
+            view=RunView(
+                run_id,
+                RunState.RECEIVED,
+                None,
+                None,
+                0,
+                None,
+                now,
+                question=str(input_payload.get("query") or "") or None,
+            ),
             tenant=tenant,
             idempotency_key=idempotency_key,
             input_payload=dict(input_payload),

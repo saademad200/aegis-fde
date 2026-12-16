@@ -1,7 +1,9 @@
 {% extends "console/base.html" %}
 {% block content %}
+<div class="ops">
+<h1 class="sr-only">Operations</h1>
 <section aria-labelledby="kpi-h">
-  <h2 id="kpi-h">Governed KPIs</h2>
+  <h2 id="kpi-h">Metrics</h2>
   <div hx-get="/console/{{ org_id }}/partials/kpis" hx-trigger="every 15s" hx-swap="innerHTML">
     {% include "console/_kpis.html" %}
   </div>
@@ -13,9 +15,10 @@
   </div>
 </section>
 <section aria-labelledby="eval-h">
-  <h2 id="eval-h">Eval scorecard</h2>
+  <h2 id="eval-h">Eval harness</h2>
   <div hx-get="/console/{{ org_id }}/partials/evals" hx-trigger="every 60s" hx-swap="innerHTML">
     {% include "console/_evals.html" %}
   </div>
 </section>
+</div>
 {% endblock %}

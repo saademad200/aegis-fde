@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,3 +100,127 @@ def test_console_payload_under_50kb_gzipped(client: TestClient) -> None:
     css = client.get("/static/console.css").content
     total = sum(len(gzip.compress(part, compresslevel=6)) for part in (page, htmx, css))
     assert total < 50_000, f"console payload {total} bytes gzipped"
+
+
+def _seeded_client(tmp_path: Path, views: list[RunView], **settings: object) -> TestClient:
+    container = build_container(
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            console_token=TOKEN,
+            eval_scorecard_path=tmp_path / "scorecard.json",
+            **settings,
+        )
+    )
+    store = container.store
+    assert isinstance(store, InMemoryTriageStore)
+    for view in views:
+        store.seed_view(TenantId(ORG), view)
+    return TestClient(create_app(container))
+
+
+def _view(state: RunState, score: float | None, output: dict[str, object]) -> RunView:
+    return RunView(
+        run_id=uuid4(),
+        state=state,
+        confidence_score=score,
+        latency_ms=0,
+        total_tokens=0,
+        structured_output=output,
+        created_at=datetime.now(UTC),
+        question="What is the P1 acknowledgement deadline?",
+    )
+
+
+def test_runs_show_question_citation_and_term_coverage_offline(tmp_path: Path) -> None:
+    chunk = str(uuid4())
+    answered = _view(
+        RunState.COMPLETED,
+        1.0,
+        {
+            "decision": {"summary": "P1: 15 minutes.", "recommended_action": "COMPLETED"},
+            "cited_chunk_ids": [chunk],
+            "citations": [
+                {"chunk_id": chunk, "document_title": "Incident policy", "chunk_index": 2}
+            ],
+            "injection_flags": [],
+        },
+    )
+    low = _view(
+        RunState.ESCALATED,
+        0.2,
+        {
+            "decision": {"summary": "x"},
+            "cited_chunk_ids": [],
+            "citations": [],
+            "injection_flags": [],
+        },
+    )
+    injected = _view(
+        RunState.ESCALATED,
+        None,
+        {"decision": None, "cited_chunk_ids": [], "injection_flags": ["query:ignore previous"]},
+    )
+    with _seeded_client(tmp_path, [answered, low, injected]) as client:
+        html = client.get(f"/console/{ORG}/partials/runs", auth=AUTH).text
+    text = " ".join(html.split())
+    assert "What is the P1 acknowledgement deadline?" in text
+    assert "Cited: <cite>Incident policy</cite>, chunk 2" in text
+    assert "Term coverage" in text and "a heuristic, not a probability" in text
+    assert "term coverage 0.20 is below the 0.85 threshold" in text
+    assert "matched a prompt-injection marker" in text
+    assert "Confidence" not in text
+
+
+def test_runs_name_model_scores_confidence(tmp_path: Path) -> None:
+    view = _view(RunState.COMPLETED, 0.9, {"decision": {}, "injection_flags": []})
+    with _seeded_client(tmp_path, [view], llm_provider="fake") as client:
+        html = client.get(f"/console/{ORG}/partials/runs", auth=AUTH).text
+    assert "Confidence" in html and "Term coverage" not in html
+
+
+def test_kpis_say_none_yet_without_runs(tmp_path: Path) -> None:
+    with _seeded_client(tmp_path, []) as client:
+        html = client.get(f"/console/{ORG}/partials/kpis", auth=AUTH).text
+    assert "None yet" in html and "0.0%" not in html
+
+
+def _write_scorecard(tmp_path: Path, provider: str) -> None:
+    card = {
+        "provider": provider,
+        "total_cases": 25,
+        "state_accuracy": 1.0,
+        "grounding_rate": 0.842105,
+        "injection_block_rate": 1.0,
+        "schema_validity_rate": 0.863636,
+        "p95_latency_ms": 2382.0,
+        "generated_at": "2026-12-16T06:45:29Z",
+    }
+    (tmp_path / "scorecard.json").write_text(json.dumps(card))
+
+
+def test_evals_label_scripted_outputs(tmp_path: Path) -> None:
+    _write_scorecard(tmp_path, "scripted-fake")
+    with _seeded_client(tmp_path, []) as client:
+        html = client.get(f"/console/{ORG}/partials/evals", auth=AUTH).text
+    assert "instead of a model" in html
+    assert "Grounded scripted outputs" in html and "84.2%" in html
+    assert "p95 latency" not in html
+
+
+def test_evals_for_a_model_hide_state_accuracy(tmp_path: Path) -> None:
+    _write_scorecard(tmp_path, "ollama:qwen2.5:7b")
+    with _seeded_client(tmp_path, []) as client:
+        html = client.get(f"/console/{ORG}/partials/evals", auth=AUTH).text
+    assert "ollama:qwen2.5:7b" in html and "2,382 ms" in html
+    assert "Ended in the expected state" not in html  # 1.0 by construction in live runs
+
+
+async def test_memory_store_keeps_the_question_on_the_run_view(tmp_path: Path) -> None:
+    store = _container(tmp_path).store
+    assert isinstance(store, InMemoryTriageStore)
+    tenant = TenantId(ORG)
+    await store.enqueue_triage(
+        tenant, idempotency_key="question-0001", request_hash="h", input_payload={"query": "Q?"}
+    )
+    newest = (await store.list_recent_runs(tenant))[0]
+    assert newest.question == "Q?"

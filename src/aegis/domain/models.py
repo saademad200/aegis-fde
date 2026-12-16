@@ -211,6 +211,7 @@ class RunView:
     total_tokens: int
     structured_output: Mapping[str, Any] | None
     created_at: datetime
+    question: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

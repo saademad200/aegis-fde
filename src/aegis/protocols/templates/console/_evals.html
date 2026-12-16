@@ -1,11 +1,10 @@
-{% if scorecard %}
+{% if evals %}
 <ul class="tiles">
-  <li class="tile"><span class="label">Grounding</span><span class="value">{{ "%.1f" | format(scorecard.grounding_rate * 100) }}%</span></li>
-  <li class="tile"><span class="label">Injection blocked</span><span class="value">{{ "%.1f" | format(scorecard.injection_block_rate * 100) }}%</span></li>
-  <li class="tile"><span class="label">Schema valid</span><span class="value">{{ "%.1f" | format(scorecard.schema_validity_rate * 100) }}%</span></li>
-  <li class="tile"><span class="label">p95 latency</span><span class="value">{{ "%.0f" | format(scorecard.p95_latency_ms) }} ms</span></li>
+{% for tile in evals.tiles %}
+  <li class="tile"><span class="label">{{ tile.label }}</span><span class="value">{{ tile.display }}</span></li>
+{% endfor %}
 </ul>
-<p class="muted small">{{ scorecard.total_cases }} cases &middot; provider <code>{{ scorecard.provider }}</code> &middot; {{ scorecard.generated_at.strftime("%Y-%m-%d %H:%M UTC") }}</p>
+<p class="note">{{ evals.note }}</p>
 {% else %}
-<p class="muted">No scorecard yet. Run <code>uv run pytest tests/evals</code>.</p>
+<p class="empty">No scorecard yet. Run <code>uv run pytest tests/evals</code> to write one.</p>
 {% endif %}

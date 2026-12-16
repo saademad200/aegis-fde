@@ -541,7 +541,8 @@ class PostgresTriageStore:
 
 
 _RUN_VIEW_SQL: Final = (
-    "SELECT id, state, confidence_score, latency_ms, total_tokens, structured_output, created_at"
+    "SELECT id, state, confidence_score, latency_ms, total_tokens, structured_output, created_at,"
+    " input_payload->>'query' AS question"
     " FROM workflow_runs"
 )
 
@@ -556,6 +557,7 @@ def _run_view(row: DictRow) -> RunView:
         total_tokens=row["total_tokens"],
         structured_output=row["structured_output"],
         created_at=row["created_at"],
+        question=row["question"],
     )
 
 

@@ -1,12 +1,24 @@
 {% if runs %}
-<table>
-  <thead><tr><th>Run</th><th>State</th><th>Conf.</th><th>Latency</th><th>Flags</th><th>Summary</th><th>Created</th></tr></thead>
+<table class="runs">
+  <thead><tr><th scope="col">Outcome</th><th scope="col">Question and answer</th><th scope="col">{{ score.name }}</th><th scope="col" class="r">Latency</th><th scope="col">Time (UTC)</th></tr></thead>
   <tbody>
   {% for run in runs %}
-    <tr><td><code title="{{ run.run_id }}">{{ run.short_id }}</code></td><td><span class="state s-{{ run.state | lower }}">{{ run.state }}</span></td><td>{{ run.confidence }}</td><td>{{ run.latency }}</td><td>{{ run.flags }}</td><td class="summary">{{ run.summary }}</td><td>{{ run.created_at }}</td></tr>
+    <tr>
+      <td class="outcome"><span class="state s-{{ run.state_class }}">{{ run.state_label }}</span>{% if run.flags %}<span class="flag">{{ run.flags_text }}</span>{% endif %}</td>
+      <td class="qa">
+        {% if run.question %}<p class="q">{{ run.question }}</p>{% endif %}
+        {% if run.answer %}<p class="a">{{ run.answer }}</p>{% endif %}
+        {% if run.reason %}<p class="a">{{ run.reason }}</p>{% endif %}
+        {% if run.citations %}<p class="cite">Cited: {% for c in run.citations %}<cite>{{ c.title }}</cite>, chunk {{ c.chunk }}{% if c.page %}, page {{ c.page }}{% endif %}{% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+      </td>
+      <td class="score" data-label="{{ score.name }}">{% if run.score is not none %}<span class="num">{{ run.score_text }}</span><svg class="meter {{ 'm-pass' if run.passes else 'm-below' }}" width="100" height="12" viewBox="0 0 100 12" aria-hidden="true" focusable="false"><rect class="m-track" x="0" y="3" width="100" height="6" rx="3"/><rect class="m-fill" x="0" y="3" width="{{ run.bar }}" height="6" rx="3"/><line class="m-tick" x1="{{ (score.threshold | float) * 100 }}" x2="{{ (score.threshold | float) * 100 }}" y1="0" y2="12"/></svg>{% else %}<span class="muted">Not scored</span>{% endif %}</td>
+      <td class="r num" data-label="Latency">{{ run.latency }}</td>
+      <td class="when" data-label="Time (UTC)"><time datetime="{{ run.created_iso }}">{{ run.created }}</time> <code title="Run ID {{ run.run_id }}">{{ run.short_id }}</code></td>
+    </tr>
   {% endfor %}
   </tbody>
 </table>
+<p class="note">{{ score.note }}</p>
 {% else %}
-<p class="muted">No runs yet for this tenant.</p>
+<p class="empty">No runs yet for this tenant. Send a question with <code>uv run scripts/send_triage.py</code>. This list refreshes every 15 seconds.</p>
 {% endif %}

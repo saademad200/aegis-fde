@@ -116,6 +116,7 @@ async def test_a_run_keeps_its_citation_after_the_document_is_replaced(
     await ingestor.ingest(alpha, [_doc("P1 incidents: the deadline is 30 minutes.")])
     view = await store.get_run(alpha, enqueued.run_id)
     assert view is not None and view.structured_output is not None
+    assert view.question == "What is the P1 incidents deadline?"
     [citation] = view.structured_output["citations"]
     assert citation["document_title"] == "SLA Policy"
     assert "15 minutes" in citation["excerpt"]
