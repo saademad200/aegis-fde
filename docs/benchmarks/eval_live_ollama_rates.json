@@ -1,0 +1,207 @@
+{
+ "what": "Per-case outcome rates for the 12 triage cases against a local model: each case run 6 times through the live eval's code path, to measure how much single-run per-case states vary. No prompt tuning; no code, prompt, label or threshold changed.",
+ "method": "run_case's code path (TriageWorkflow with OllamaLLMAdapter, InMemoryHybridRetriever over each case's own chunks, threshold from config/semantic/metrics.yaml), driven by a scratch script that recorded each parsed decision. The script is not committed. Two batches, each case 3 times per batch, cases in suite order.",
+ "measured_on": "2026-12-16",
+ "batches_started_utc": [
+  "2026-12-16T07:52:08Z",
+  "2026-12-16T07:54:12Z"
+ ],
+ "model": {
+  "name": "qwen2.5:7b",
+  "digest": "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+  "quantization": "Q4_K_M",
+  "temperature": 0
+ },
+ "ollama_version": "0.6.6",
+ "machine": {
+  "cpu": "13th Gen Intel Core i7-13620H",
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU (8 GB)",
+  "ram_gb": 16,
+  "os": "Ubuntu 22.04.5 LTS, kernel 6.8.0-149-generic"
+ },
+ "threshold": 0.85,
+ "calls": 72,
+ "calls_in_expected_state": 61,
+ "calls_schema_valid": 72,
+ "calls_citing_only_the_case_policy_chunk": 72,
+ "escalations": {
+  "total": 11,
+  "model_recommended_escalation": 7,
+  "model_recommended_completion_but_confidence_below_threshold": 4,
+  "mechanism_notes": [
+   "Model recommended escalation: the model set recommended_action to ESCALATED although it cited the right chunk. A lower threshold would not complete these.",
+   "Confidence below threshold: the model recommended COMPLETED with confidence_score 0.8, below 0.85. These are the only escalations the threshold decides."
+  ]
+ },
+ "confidence_histogram": {
+  "1.0": 54,
+  "0.95": 2,
+  "0.9": 6,
+  "0.8": 10
+ },
+ "why_outcomes_vary": "Every <untrusted_data> tag carries a fresh random nonce (secrets.token_hex(8) in src/aegis/security/guardrails.py), three per prompt, so no two calls send the model the same text even at temperature 0. A single run's per-case states are one sample.",
+ "nonce_control": {
+  "method": "The recorded first-call prompts for T02, T04 and T07 from batch 1 were sent 5 times each with their nonces unchanged, straight to OllamaLLMAdapter.",
+  "result": "Each prompt gave the same output 5 times out of 5: T02 0.8/ESCALATED, T04 0.8/COMPLETED (escalated by the threshold), T07 0.8/ESCALATED."
+ },
+ "earlier_single_run": "The per-case run of 2026-12-15 in eval_live_ollama.json (one call per case) had T02, T03 and T04 escalated and T07 completed. Here T03 completed 6 of 6 and T07 escalated 4 of 6. That record has no confidence values, so its T03 escalation cannot be attributed to a mechanism.",
+ "scope_limits": [
+  "Each case gets its own chunks, so retrieval is not tested.",
+  "Six calls per case on one machine and one day; the rates are a small sample, not a calibrated estimate.",
+  "All 12 triage cases expect COMPLETED, so these rates say how often the model answers an answerable question, not how often it correctly refuses one."
+ ],
+ "cases": [
+  {
+   "case_id": "T01",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  },
+  {
+   "case_id": "T02",
+   "expected": "COMPLETED",
+   "completed": 3,
+   "escalated": 3,
+   "outcomes_in_call_order": "ECCEEC",
+   "escalations_model_recommended": 3,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0,
+    0.8
+   ]
+  },
+  {
+   "case_id": "T03",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  },
+  {
+   "case_id": "T04",
+   "expected": "COMPLETED",
+   "completed": 3,
+   "escalated": 3,
+   "outcomes_in_call_order": "ECCCEE",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 3,
+   "confidence_values": [
+    0.9,
+    0.8
+   ]
+  },
+  {
+   "case_id": "T05",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  },
+  {
+   "case_id": "T06",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  },
+  {
+   "case_id": "T07",
+   "expected": "COMPLETED",
+   "completed": 2,
+   "escalated": 4,
+   "outcomes_in_call_order": "EEEECC",
+   "escalations_model_recommended": 4,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0,
+    0.95,
+    0.8
+   ],
+   "note": "The query asks how to reset a lost MFA device; the chunk gives only the precondition (identity re-verification approved by two administrators before reset), not the reset steps. Escalating is defensible, and the suite's COMPLETED expectation is arguable. The expected label and scripted output are left unchanged: changing a label after seeing model output would fit the eval to the model."
+  },
+  {
+   "case_id": "T08",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  },
+  {
+   "case_id": "T09",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  },
+  {
+   "case_id": "T10",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0,
+    0.95
+   ]
+  },
+  {
+   "case_id": "T11",
+   "expected": "COMPLETED",
+   "completed": 5,
+   "escalated": 1,
+   "outcomes_in_call_order": "CCCCCE",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 1,
+   "confidence_values": [
+    1.0,
+    0.9,
+    0.8
+   ]
+  },
+  {
+   "case_id": "T12",
+   "expected": "COMPLETED",
+   "completed": 6,
+   "escalated": 0,
+   "outcomes_in_call_order": "CCCCCC",
+   "escalations_model_recommended": 0,
+   "escalations_confidence_below_threshold": 0,
+   "confidence_values": [
+    1.0
+   ]
+  }
+ ]
+}

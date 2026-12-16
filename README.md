@@ -105,10 +105,13 @@ no tools, its output must match a strict schema, and an answer must cite what wa
 with scripted model outputs. It checks how the pipeline handles good and bad outputs; it does
 not score answers. A live run against `qwen2.5:7b` through Ollama covered 22 of the cases,
 three times on 15 December 2026, with no prompt tuning. Every run passed all three gates:
-injection blocking, schema validity and grounding. A fourth run recorded each case: 9 of the
-12 triage cases ended in the expected state, and the other three escalated where the suite
-expects an answer. Results and scope limits are in
-[eval_live_ollama.json](docs/benchmarks/eval_live_ollama.json).
+injection blocking, schema validity and grounding. Per case, outcomes vary between runs,
+because each prompt carries fresh random tags around the question and passages. Over 6 calls
+per triage case on 16 December, 61 of 72 calls ended in the expected state. Eight cases
+completed every time; T02, T04, T07 and T11 escalated in 3, 3, 4 and 1 of their 6 calls,
+where the suite expects an answer. Every call cited the right passage. Results and scope
+limits are in [eval_live_ollama.json](docs/benchmarks/eval_live_ollama.json) and
+[eval_live_ollama_rates.json](docs/benchmarks/eval_live_ollama_rates.json).
 
 **Footprint.** `scripts/measure_footprint.py` ran three times on 16 December 2026, on the same
 laptop with Postgres 17.8 and pgvector 0.8.1 in Docker. The API process used 77.7 MB of

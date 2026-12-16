@@ -180,6 +180,8 @@ grounding. The live eval hands each case its own chunks, so it does not test ret
 - `src/aegis/evals/harness.py`: runs cases through the same `TriageWorkflow` the worker
   uses.
 - `src/aegis/evals/scorecard.py`: the metrics and gates.
+- `config/semantic/metrics.yaml`: `min_confidence`, the threshold a run's score must reach
+  to complete (0.85).
 
 **What production usually needs.**
 
@@ -191,6 +193,11 @@ grounding. The live eval hands each case its own chunks, so it does not test ret
   a fluent wrong one.
 - The eval in CI for prompt and model changes, and the escalation rate watched in
   production.
+- A threshold set from evals on your own questions and model. Model-reported confidence is
+  coarse: over 72 live calls on 16 December, `qwen2.5:7b` reported only 1.0, 0.95, 0.9 or
+  0.8, so the kit's 0.85 falls between its two most common values below 1.0. Per-case
+  outcomes also vary between runs, so compare rates over several runs, not one
+  (`docs/benchmarks/eval_live_ollama_rates.json`).
 
 **Rough size.** A first set of about 100 real questions with expected sources: a few days of
 a domain expert's time, plus a day or two of engineering to add retrieval scoring.
